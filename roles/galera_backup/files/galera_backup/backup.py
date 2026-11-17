@@ -34,18 +34,19 @@ from .common import (
     publish_drill_freshness,
     record_state_failure,
     record_state_locked,
+    restore_default_context,
     set_module_redactor,
 )
 from .crypto import ENCRYPTION_METHOD_V3, FORMAT_VERSION, encrypt_payload
 from .config import RunConfig, load_run_config, load_secrets
 from .errors import BackupError, combine_failures
-from .fsutil import file_sha256_and_size, remove_sensitive_work_dir
+from .fsutil import atomic_write, file_sha256_and_size, remove_sensitive_work_dir
 from .locking import LockManager, resolve_lock_path
 from .runner import CommandRunner, SecretRedactor
 from .secrets import redactable_secret_values, sensitive_secret_values
 from .state import EventManager, StateManager
 from .storage.artifacts import ArtifactSet, drill_marker_measurements, drill_marker_unixtime
-from .textutil import sanitize_cluster_name
+from .textutil import escape_metric_label, sanitize_cluster_name
 
 
 def query_galera_vars(socket_path: Path, runner: CommandRunner) -> dict[str, str]:
@@ -374,41 +375,26 @@ def run_retention(
     publikacji nigdy nie dostaje prawa delete, wiec nie da sie przypadkiem
     skasowac historii kluczem lezacym na kazdym wezle Galery.
 
-    Wezel bez poswiadczenia retencji konczy bez zdarzenia: dokladnie jeden host
-    w klastrze jest koordynatorem, a dwa pozostale nie maja tu nic do roboty.
-
-    Nigdy nie podnosi wyjatku. Kopia jest w tym momencie opublikowana i
-    zweryfikowana; awaria retencji jest raportowana zdarzeniem i NIE degraduje
-    udanego backupu (zachowanie sprzed rozdzielenia poswiadczen).
+    Metrykę S3 zapisuje wyłącznie koordynator, osobno od metryk donora.
+    Awaria retencji nie zmienia wyniku opublikowanej kopii.
     """
+    is_s3 = backend_type == "s3"
+    if is_s3 and not has_retention_credential(secrets):
+        return
+    if not is_s3 and backup_backend is None:
+        return
+
     backend = backup_backend
     dedicated = None
-
-    if backend_type == "s3":
-        if not has_retention_credential(secrets):
-            return
-        try:
+    success = False
+    try:
+        if is_s3:
             dedicated = get_storage_backend(cfg, secrets, runner, purpose="retention")
             dedicated.preflight()
             backend = dedicated
-        except BackupError as exc:
-            event_mgr.emit(
-                "retention.failure",
-                {"error_code": exc.code, "message": exc.public_message},
-            )
-            return
-        except Exception as exc:
-            event_mgr.emit(
-                "retention.failure", {"error_code": "E_STORAGE", "message": str(exc)}
-            )
-            return
-
-    if backend is None:
-        return
-
-    try:
         deleted = backend.prune(datetime.now(timezone.utc), cfg.retention_days)
         event_mgr.emit("retention.success", {"deleted": int(deleted or 0)})
+        success = True
     except BackupError as exc:
         event_mgr.emit(
             "retention.failure",
@@ -424,6 +410,24 @@ def run_retention(
                 dedicated.close()
             except Exception:
                 pass
+        if is_s3:
+            try:
+                path = cfg.paths.metric_file.with_name(f"galera_backup_retention-{cfg.cluster_name}.prom")
+                labels = (
+                    f'cluster="{escape_metric_label(cfg.metric_cluster_label)}",'
+                    f'coordinator="{escape_metric_label(cfg.scheduler_system_hostname)}"'
+                )
+                atomic_write(
+                    path,
+                    f"galera_backup_retention_last_run_success{{{labels}}} {int(success)}\n"
+                    f"galera_backup_retention_last_run_unixtime{{{labels}}} {int(time.time())}\n",
+                    mode=0o644,
+                )
+                restore_default_context(path)
+            except Exception as exc:
+                event_mgr.emit(
+                    "retention.metrics_failure", {"error_code": "E_METRICS", "message": str(exc)}
+                )
 
 
 def run_backup(

@@ -34,7 +34,8 @@ przed split-brain (ISC-17, ISC-30).
 2. **Weryfikacja najświeższego stanu (latest-state verification):**
    Ocalały węzeł NIE jest automatycznie węzłem o najświeższym stanie — pozostałe węzły mogły zatwierdzić
    nowsze transakcje tuż przed awarią lub ocalały węzeł mógł wypaść z synchronizacji wcześniej. Jeśli dyski
-   pozostałych węzłów są dostępne, zweryfikuj i porównaj pozycje (jak w Scenariuszu B krok 1–2).
+   pozostałych węzłów są dostępne, zweryfikuj pełne pozycje `UUID:seqno` (Scenariusz B, kroki 1–2).
+   Porównuj `seqno` tylko w obrębie jednej, potwierdzonej historii.
    Jeśli nie można potwierdzić najświeższego stanu, zatrzymaj tę procedurę; odzyskiwanie z możliwą
    utratą transakcji wymaga osobnej, jawnej decyzji o akceptacji utraty danych.
 
@@ -115,17 +116,24 @@ To poprawne zachowanie — Galera odmawia zgadywania, który węzeł ma najświe
 **Ścieżka zautomatyzowana:** `make cluster-recover CLUSTER=<name> CONFIRM=yes`
 (odmawia przy żywym Primary, zatrzymuje klaster serialnie, wybiera węzeł bootstrap
 z `grastate.dat`, reuse'uje kanoniczny `playbooks/bootstrap.yml`, potem join).
-Automat STAJE PRZED wyborem węzła, gdy jakikolwiek `grastate.dat` ma `seqno: -1`
-lub wartość uszkodzoną: `-1` to pozycja nieznana, nieporównywalna — automat
-nie porównuje jej i nie wybiera na jej podstawie. Operator uruchamia wtedy
-`mariadbd --wsrep-recover` na KAŻDYM węźle (krok 1 poniżej), porównuje
-odzyskane pozycje i wybiera węzeł z NAJWYŻSZĄ, po czym powtarza
-`make cluster-recover CLUSTER=<name> CONFIRM=yes BOOTSTRAP_NODE=<węzeł>`
-(jawne wskazanie węzła z `-1` jest dopuszczalne właśnie i tylko po tym
-odzyskaniu). Także przy remisie znanych seqno/safe_to_bootstrap automat staje
-i wymaga `BOOTSTRAP_NODE=<węzeł>` — kroki poniżej to procedura ręczna
-dla przypadków, których `grastate.dat` nie rozstrzyga (np. pozycje
-odzyskane z journala po nieczystym zamknięciu).
+Przed porównaniem `seqno`, uwzględnieniem `BOOTSTRAP_NODE` lub zmianą
+`safe_to_bootstrap` automat wymaga poprawnych plików i jednego wspólnego,
+niezerowego UUID historii na wszystkich węzłach.
+
+- **Różne znane UUID:** automat wypisuje węzły i ich UUID, a następnie odmawia,
+  również z `BOOTSTRAP_NODE`. Nie wybieraj większości ani najwyższego `seqno`
+  między historiami. Zostaw usługi zatrzymane, zabezpiecz dane i ustal
+  autorytatywną historię poza tą procedurą.
+- **Brak odczytu lub uszkodzone pole:** napraw źródło problemu na podstawie
+  zweryfikowanych danych; jawne wskazanie węzła nie omija odmowy. Nie nadpisuj
+  UUID, żeby wymusić zgodność.
+- **UUID zerowy (nil) `00000000-0000-0000-0000-000000000000`:** oznacza brak
+  informacji o historii, nie odrębną historię. Automat odmawia także z
+  `BOOTSTRAP_NODE`. Wykonaj kroki 1–2 przed decyzją o ręcznym bootstrapie.
+- **Wspólny znany UUID, ale `seqno: -1`:** `-1` to nieznana pozycja. Wykonaj
+  kroki 1–2, a następnie powtórz z `BOOTSTRAP_NODE=<węzeł>`. Przy remisie
+  znanych pozycji lub znaczników `safe_to_bootstrap` automat również wymaga
+  wskazania zweryfikowanego węzła.
 
 **Świeży dowód automatu (2026-09-30):** po kontrolowanym, łagodnym zatrzymaniu
 3/3 usług Cassiopei automat wybrał najświeższy `c18db3`, przywrócił 3/3
@@ -133,21 +141,34 @@ Primary/Synced/Ready i ruch przez VIP bez utraty zmierzonych ACK oraz bez
 błędów ruchu sąsiedniego Oriona. [Zapis próby, czasy i granice dowodu](../records/2026-09-30-cassiopeia-cold-recovery.md).
 Ta próba nie sprawdza power-loss ani odzyskiwania nieznanego `seqno: -1`.
 
-1. **Odczytaj odzyskane pozycje.** `mariadbd --wsrep-recover` uruchomione ręcznie
-   NIE wypisuje pozycji (kończy się po jednej linii `[Note]`). Pozycję wylicza
-   `ExecStartPre` unitu i loguje ją do journala — dlatego czytamy stamtąd:
+1. **Odzyskaj pełne pozycje na wszystkich węzłach.** Zostaw MariaDB zatrzymaną.
+   Zachowaj kopię `grastate.dat` z każdego węzła do porównania w kroku 2.
+   Na każdym węźle uruchom pomocnik `galera_recovery`; używa
+   `mariadbd --wsrep-recover` do odzyskania pozycji bez normalnego startu
+   usługi ([procedura MariaDB](https://mariadb.com/docs/galera-cluster/high-availability/resetting-the-quorum-cluster-bootstrap#full-cluster-crash),
+   [pomocnik dla systemd](https://mariadb.com/docs/server/server-management/starting-and-stopping-mariadb/systemd/starting#recovering-a-nodes-cluster-position)).
+   Zapisz nazwę węzła i pozycję `UUID:seqno` z **bieżącego** przebiegu
+   (np. w wyjściu `--wsrep_start_position=`); nie używaj starego wpisu z journala.
    ```bash
-   ansible galera -i clusters/<name>/inventory.yml -b -m shell \
-     -a "systemctl start mariadb >/dev/null 2>&1; journalctl -u mariadb --no-pager \
-         | grep 'Recovered position' | tail -1"
+   sudo galera_recovery
    ```
-   (start i tak padnie — chodzi wyłącznie o wpis `WSREP: Recovered position <uuid>:<seqno>`.)
-2. **Wybierz węzeł z najwyższym seqno.** Gdy wszystkie są równe (klaster zatrzymał się
-   zsynchronizowany), nie ma ryzyka utraty danych — wybierz `galera_node_idx: 1`.
-   Gdy się różnią, MUSISZ wziąć najwyższy: bootstrap niższego = cicha utrata transakcji.
-3. **Pokaż plan i potwierdź** (jaki węzeł, jakie seqno, czy równe).
-4. **Odblokuj bootstrap na wybranym węźle** — `bootstrap.yml` celowo odmawia przy
-   `safe_to_bootstrap: 0` (ISC-65), więc flagę ustawia świadomie operator:
+2. **Potwierdź historię, potem wybierz najwyższy `seqno`.**
+   Wszystkie odzyskane pozycje muszą mieć ten sam niezerowy UUID i nieujemny `seqno`.
+   UUID odzyskanej pozycji nie może przeczyć żadnemu znanemu UUID z `grastate.dat`.
+   Jeśli z któregokolwiek węzła nie ma kompletnej odzyskanej pozycji lub
+   znaleziono sprzeczność, **przerwij**. Dopiero w jednej potwierdzonej historii
+   wybierz najwyższy odzyskany `seqno`; jeśli kilka węzłów
+   ma tę samą najwyższą pozycję, wskaż jeden z nich.
+3. **Potwierdź plan**: zanotuj pozycje wszystkich węzłów i nazwę wybranego.
+   Jeśli `grastate.dat` na wszystkich węzłach ma poprawne pola i wspólny znany
+   UUID, powtórz `make cluster-recover CLUSTER=<name> CONFIRM=yes BOOTSTRAP_NODE=<węzeł>`.
+   Ten przebieg ustawi flagę na wybranym węźle, wykona bootstrap i dołączy
+   pozostałe. Po sukcesie przejdź do weryfikacji.
+4. **Ręczna ścieżka dla utrzymującego się UUID nil:** użyj jej wyłącznie, gdy
+   wszystkie pliki `grastate.dat` są czytelne i poprawne poza nieznanym UUID,
+   a krok 2 potwierdził jedną historię i pozycje wszystkich węzłów. Jeśli
+   `safe_to_bootstrap` wybranego węzła wynosi `0`, ustaw `1`; nie zmieniaj UUID
+   ani `seqno` (ISC-65). Ustaw `SST_PASSWORD` w środowisku przed bootstrapem.
    ```bash
    ansible <node> -i clusters/<name>/inventory.yml -b -m shell \
      -a "sed -i 's/^safe_to_bootstrap: 0/safe_to_bootstrap: 1/' /var/lib/mysql/grastate.dat"
@@ -156,7 +177,11 @@ Ta próba nie sprawdza power-loss ani odzyskiwania nieznanego `seqno: -1`.
      -e bootstrap_confirm_all_down=true
    # (Flaga bootstrap_confirm_all_down=true jest wymagana przez Audit#2, gdy pozostałe węzły
    # są nieosiągalne po SSH; automat make cluster-recover przekazuje ją zawsze).
-5. **Dołącz pozostałe:** `make cluster-join CLUSTER=<name>`.
+5. **Dołącz pozostałe po ręcznym bootstrapie**, przekazując nazwę wybranego
+   węzła. Bez tego `cluster-join` założy, że dawcą jest pierwszy host w grupie.
+   ```bash
+   make cluster-join CLUSTER=<name> ANSIBLE_OPTS='-e join_bootstrap_node=<węzeł>'
+   ```
 6. **Sprawdź warstwy zależne.** `cluster-join` nie provisionuje ProxySQL ani PMM.
    Po samym zatrzymaniu usług ich istniejące rejestracje mogą pozostać poprawne:
    w próbie z 2026-09-30 backendy, metryki i QAN wróciły bez rekonfiguracji.
@@ -172,6 +197,7 @@ Ta próba nie sprawdza power-loss ani odzyskiwania nieznanego `seqno: -1`.
 - `bootstrap.yml` odpytuje wszystkie osiągalne węzły i odmawia startu, jeśli którykolwiek już raportuje `Primary`.
 - Audit#2: Nieosiągalne węzły (`galera_state_unreachable`) wymagają jawnego `-e bootstrap_confirm_all_down=true` po uprzednim fencingu out-of-band.
 - Fail-closed: Węzły w stanie nieznanym (`galera_state_unknown`) bezwzględnie blokują bootstrap i cold recovery — żadna flaga nie znosi tej blokady.
+- Fail-closed: `cluster-recover` nie porównuje `seqno` ani nie wybiera węzła bez wspólnego, znanego UUID historii; `BOOTSTRAP_NODE` nie znosi tej blokady.
 - Brak redukcji topologii bez arbitra: Sam ADR nie pozwala na stałą pracę w topologii 2-węzłowej bez `garbd`; wymagane jest odtworzenie 3 węzłów.
 
 ## Weryfikacja po recovery
@@ -188,4 +214,4 @@ make lab-monitoring-verify CLUSTER=<name>
 
 - SSH do wszystkich węzłów Galera
 - `grastate.dat` odczyt
-- `mariadb --wsrep-recover` na każdym węźle
+- `galera_recovery` (`mariadbd --wsrep-recover`) na każdym węźle

@@ -119,6 +119,7 @@ def main() -> int:
     restore_parser = subparsers.add_parser("restore", help="Run physical restore")
     restore_parser.add_argument("cluster", help="Logical cluster name")
     restore_parser.add_argument("--confirm", action="store_true", help="Confirm destruction of restore host datadir")
+    restore_parser.add_argument("--backup-name", help="Restore this exact backup generation instead of the latest")
 
     args = parser.parse_args()
     cluster_name = sanitize_cluster_name(args.cluster)
@@ -137,7 +138,7 @@ def main() -> int:
             return 1
     elif args.command == "restore":
         try:
-            run_restore(cluster_name=cluster_name, confirm=args.confirm)
+            run_restore(cluster_name=cluster_name, confirm=args.confirm, backup_name=args.backup_name)
             return 0
         except BackupError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)

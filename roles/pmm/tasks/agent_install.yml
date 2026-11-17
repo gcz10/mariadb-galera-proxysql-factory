@@ -20,8 +20,8 @@
 # NIGDY @'localhost'. Konto @localhost jest w tym repo uznane za legacy i
 # Sciezka agentless usuwa konto legacy; tworzenie go tutaj dawalo ping-pong
 # (agent tworzy, agentless kasuje) i F11 nigdy nie zbiegalo do changed=0.
-# Od 2026-10-26 host konta to zrodla eksportera (pmm_monitor_sources), nie '%':
-# pod lokalnym agentem 127.0.0.1, bo eksporter laczy sie po TCP.
+# Host konta wynika z topologii, nie z wywołującego playbooka. Lokalny
+# eksporter łączy się po TCP z 127.0.0.1.
 #
 # CIEN ANONIMOWYCH KONT: swieza instalacja Mariadb tworzy ''@'localhost'
 # (i ''@'<hostname>'). Przed `skip_name_resolve=ON` MariaDB resolvowala
@@ -52,6 +52,7 @@
 
 - name: "Wspolna rejestracja konta pmm_monitor"
   ansible.builtin.include_tasks: monitor_account.yml
+  when: pmm_monitor_account_owner | bool
 
 # P1-A (audyt 2026-09): wczesniej percona-release byl instalowany prosto z dnf
 # pod mutowalnym URL `percona-release-latest.noarch.rpm` i z `disable_gpg_check:

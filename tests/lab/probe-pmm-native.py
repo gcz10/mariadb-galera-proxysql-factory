@@ -290,7 +290,7 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
 
     Reguly czytamy BLOKAMI, nie pojedyncza regexpa po UID: kazdy wpis moze
     nosic marker (`shared`, `requires_tls`, `requires_backup`,
-    `requires_restore_drill`), ktory decyduje, czy regula w ogole powstaje dla
+    `requires_s3_retention`, `requires_restore_drill`), ktory decyduje, czy regula w ogole powstaje dla
     TEGO klastra. Sama lista UID-ow tego nie widzi i sonda zadalaby od klastra
     regul, ktorych f15 u niego swiadomie nie tworzy. Bramki sa TE SAME, co
     `f15_effective_rules` w f15_alerts.yml.
@@ -299,7 +299,7 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
     tenant_uid_prefix, _ = alert_uid_prefixes(cluster_label)
     rule_blocks = re.split(r'^\s*-\s*uid:\s*', alerts_source, flags=re.M)[1:]
     rule_suffixes, shared_suffixes = [], []
-    tls_suffixes, backup_suffixes, restore_suffixes = [], [], []
+    tls_suffixes, backup_suffixes, restore_suffixes, retention_suffixes = [], [], [], []
     for block in rule_blocks:
         m = re.match(
             r'"(?P<scope>isa-(?:\{\{\s*cluster_label\s*\}\}|shared)|'
@@ -321,6 +321,8 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
             restore_suffixes.append(suffix)
         elif re.search(r'^\s+requires_backup:\s*true', body, re.M):
             backup_suffixes.append(suffix)
+        elif re.search(r'^\s+requires_s3_retention:\s*true', body, re.M):
+            retention_suffixes.append(suffix)
         else:
             rule_suffixes.append(suffix)
     if not rule_suffixes:
@@ -337,10 +339,13 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
     if (cluster_config.get("tls") or {}).get("mode", "disabled") == "full":
         # Bez TLS metryka wygasania ma wartosc 0 i regula nie ma sensu.
         expected |= {f"{tenant_uid_prefix}-{suffix}" for suffix in tls_suffixes}
-    if bool((cluster_config.get("backup") or {}).get("enabled", True)):
+    backup_config = cluster_config.get("backup") or {}
+    if bool(backup_config.get("enabled", True)):
         # Symetrycznie do TLS: bez backupu te reguly nie maja czego mierzyc i
         # paliłyby sie wiecznie, wiec f15 ich nie tworzy.
         expected |= {f"{tenant_uid_prefix}-{suffix}" for suffix in backup_suffixes}
+        if backup_config.get("destination") == "s3":
+            expected |= {f"{tenant_uid_prefix}-{suffix}" for suffix in retention_suffixes}
     if restore_drill_enabled(cluster_config):
         # Wiek drillu ma sens tylko tam, gdzie drille sa planowane; produkcja
         # (`restore_test_schedule: disabled`) ich nie ma, a regula pali by sie

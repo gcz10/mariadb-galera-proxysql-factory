@@ -1,8 +1,13 @@
-"""Behavioral guards for the managed PMM backup bucket and lifecycle rule."""
+"""Behavioral guards for the managed PMM backup bucket and restart obligation."""
+import fcntl
 import json
 import os
+import shlex
+import signal
 import subprocess
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -13,6 +18,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 PLAY = yaml.safe_load((REPO / "playbooks/platform_pmm_backup.yml").read_text())[0]
+BACKUP_SCRIPT = REPO / "roles/infra_services/files/isa-pmm-backup.sh"
 TASKS = {task["name"]: task for task in PLAY["tasks"][1]["block"]}
 JINJA = NativeEnvironment(undefined=jinja2.StrictUndefined)
 JINJA.filters["from_json"] = json.loads
@@ -174,6 +180,224 @@ class TestPmmBackupLifecycle(unittest.TestCase):
                                               pmm_backup={"retention_days": 35}), mutate)
         with self.assertRaises(ValueError):
             JINJA.from_string(parse).render(pmm_backup_ilm={"rc": 1, "stdout": "not JSON"})
+
+
+class TestPmmBackupRestart(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        self.config = self.root / "config"
+        self.config.mkdir(mode=0o700)
+        self.config.joinpath("backup.env").write_text(
+            "PMM_BACKUP_BUCKET=example\nPMM_BACKUP_PLATFORM=example\nPMM_BACKUP_MC_IMAGE=fake-mc\n",
+            encoding="utf-8")
+        self.metrics = self.root / "metrics"
+        self.metrics.mkdir()
+        self.lock = self.root / "lock"
+        self.marker = self.config / Path(PLAY["vars"]["pmm_backup_restart_marker"]).name
+        self.state = self.root / "state"
+        self.state.write_text("running", encoding="utf-8")
+        self.events = self.root / "events"
+        self.events.touch()
+        self.script = self.root / "backup.sh"
+        script = BACKUP_SCRIPT.read_text(encoding="utf-8")
+        for original, path in {
+            str(Path(PLAY["vars"]["pmm_backup_restart_marker"]).parent): self.config,
+            "/var/lib/isa-pmm-backup": self.root / "staging",
+            "/usr/local/percona/pmm/collectors/textfile-collector/low-resolution": self.metrics,
+            "/run/lock/isa-pmm-backup.lock": self.lock,
+        }.items():
+            self.assertIn(original, script)
+            script = script.replace(original, shlex.quote(str(path)))
+        self.script.write_text(script, encoding="utf-8")
+
+        # No Docker daemon, GNU sync, or util-linux flock needed on the test runner.
+        tool = self.root / "fake-tool"
+        tool.write_text("#!/usr/bin/env python3\n" + textwrap.dedent("""\
+            import fcntl
+            import os
+            import stat
+            import sys
+            import time
+            from pathlib import Path
+
+            root = Path(os.environ["PMM_FIXTURE"])
+            marker = root / "config" / "restart-pending"
+            state = root / "state"
+            events = root / "events"
+            tool = Path(sys.argv[0]).name
+            args = sys.argv[1:]
+
+            def record(event):
+                with events.open("a", encoding="utf-8") as log:
+                    log.write(event + "\\n")
+
+            if tool == "flock":
+                root.joinpath("lock-entered").touch()
+                mode = fcntl.LOCK_NB if "-n" in args else 0
+                fcntl.flock(int(args[-1]), fcntl.LOCK_EX | mode)
+            elif tool == "sync":
+                assert args == ["-f", str(marker.parent)], args
+                record("sync:pending" if marker.exists() else "sync:clear")
+                if marker.exists() and os.environ.get("FAIL_SYNC"):
+                    sys.exit(29)
+            elif args[:3] == ["inspect", "pmm-server", "--format"]:
+                if args[3] == "{{.Config.Image}}":
+                    print("fake-pmm")
+                elif args[3] == "{{.State.Status}}":
+                    print(state.read_text())
+                else:
+                    raise AssertionError(args)
+            elif args == ["stop", "pmm-server"]:
+                meta = marker.stat()
+                assert meta.st_uid == os.geteuid() and stat.S_IMODE(meta.st_mode) == 0o600
+                assert events.read_text().splitlines()[-1] == "sync:pending"
+                record("stop")
+                if os.environ.get("PAUSE_STOP"):
+                    root.joinpath("stop-entered").touch()
+                    deadline = time.monotonic() + 10
+                    while not root.joinpath("stop-release").exists():
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
+                state.write_text("exited")
+            elif args == ["start", "pmm-server"]:
+                assert marker.exists()
+                record("start")
+                if os.environ.get("START_RESULT") == "error":
+                    sys.exit(33)
+                if os.environ.get("START_RESULT") != "not-running":
+                    state.write_text("running")
+            elif args[0] == "run" and "--entrypoint" in args:
+                assert state.read_text() == "exited"
+                record("archive")
+                sys.exit(27)
+            else:
+                raise AssertionError((tool, args))
+            """), encoding="utf-8")
+        tool.chmod(0o700)
+        for name in ("docker", "flock", "sync"):
+            self.root.joinpath(name).symlink_to(tool)
+        self.env = dict(os.environ, PMM_FIXTURE=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
+
+    def run_backup(self, *args, **settings):
+        return subprocess.run(["/bin/bash", str(self.script), *args], env={**self.env, **settings},
+                              capture_output=True, text=True, timeout=10)
+
+    def events_seen(self):
+        return self.events.read_text(encoding="utf-8").splitlines()
+
+    def wait_for(self, filename, process):
+        deadline = time.monotonic() + 5
+        while not (self.root / filename).exists():
+            self.assertIsNone(process.poll(), f"backup exited before reaching {filename}")
+            self.assertLess(time.monotonic(), deadline, f"backup never reached {filename}")
+            time.sleep(0.01)
+
+    def interrupt_during_stop(self, sig):
+        with subprocess.Popen(
+            ["/bin/bash", str(self.script)], env={**self.env, "PAUSE_STOP": "1"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as backup:
+            try:
+                self.wait_for("stop-entered", backup)
+                backup.send_signal(sig)
+            finally:
+                self.root.joinpath("stop-release").touch()
+            _, stderr = backup.communicate(timeout=10)
+        return backup.returncode, stderr
+
+    def test_failed_archive_restores_pmm_and_clears_marker(self):
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 27, result.stderr)
+        self.assertEqual(self.state.read_text(), "running")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events_seen(), ["sync:pending", "stop", "archive", "start", "sync:clear"])
+
+    def test_stop_is_not_attempted_when_sync_fails(self):
+        result = self.run_backup(FAIL_SYNC="1")
+        self.assertEqual(result.returncode, 29, result.stderr)
+        self.assertEqual(self.state.read_text(), "running")
+        self.assertEqual(self.events_seen(), ["sync:pending", "sync:clear"])
+
+    def test_term_during_stop_restores_pmm_before_exiting(self):
+        code, stderr = self.interrupt_during_stop(signal.SIGTERM)
+        self.assertEqual(code, 143, stderr)
+        self.assertEqual(self.state.read_text(), "running")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events_seen(), ["sync:pending", "stop", "start", "sync:clear"])
+
+    def test_uncatchable_interruption_leaves_obligation_until_docker_confirms_running(self):
+        code, stderr = self.interrupt_during_stop(signal.SIGKILL)
+        self.assertEqual(code, -signal.SIGKILL, stderr)
+        self.assertEqual(self.state.read_text(), "exited")
+        self.assertTrue(self.marker.exists())
+        self.config.joinpath("backup.env").unlink()  # Boot recovery is independent of backup configuration.
+
+        for failure in ("error", "not-running"):
+            with self.subTest(failure=failure):
+                result = self.run_backup("--recover", START_RESULT=failure)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.marker.exists())
+        result = self.run_backup("--recover")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state.read_text(), "running")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events_seen(), ["sync:pending", "stop", "start", "start", "start", "sync:clear"])
+
+    def test_previously_stopped_pmm_is_not_started_without_an_obligation(self):
+        self.state.write_text("exited")
+        result = self.run_backup("--recover")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events_seen(), [])
+        result = self.run_backup()
+        self.assertEqual(result.returncode, 27, result.stderr)
+        self.assertEqual(self.events_seen(), ["archive"])
+        self.assertEqual(self.state.read_text(), "exited")
+        self.assertFalse(self.marker.exists())
+
+    def test_recovery_rechecks_marker_after_waiting_for_live_backup_lock(self):
+        self.marker.touch()
+        with self.lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                ["/bin/bash", str(self.script), "--recover"], env=self.env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ) as recovery:
+                try:
+                    self.wait_for("lock-entered", recovery)
+                    self.marker.unlink()
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                _, stderr = recovery.communicate(timeout=10)
+        self.assertEqual(recovery.returncode, 0, stderr)
+        self.assertEqual(self.events_seen(), [])
+
+
+class TestPmmBackupUnitWiring(unittest.TestCase):
+    def test_recovery_is_enabled_before_the_new_backup_script_and_timer(self):
+        unit = TASKS["Jednostka wznowienia PMM po przerwaniu kopii"]["ansible.builtin.copy"]["content"]
+        for setting in ("Requires=docker.service", "After=docker.service", "WantedBy=docker.service",
+                        "ConditionPathExists={{ pmm_backup_restart_marker }}",
+                        "ExecStart=/usr/local/sbin/isa-pmm-backup --recover"):
+            self.assertIn(setting, unit.splitlines())
+        enable = TASKS["Wlacz jednostke wznowienia PMM"]["ansible.builtin.systemd"]
+        self.assertTrue(enable["enabled"])
+        steps = list(TASKS)
+        self.assertLess(steps.index("Wlacz jednostke wznowienia PMM"), steps.index("Skrypt kopii"))
+        self.assertLess(steps.index("Skrypt kopii"), steps.index("Wlacz timer"))
+        self.assertIn("Persistent=false", TASKS["Timer kopii"]["ansible.builtin.copy"]["content"].splitlines())
+        service = TASKS["Jednostka uslugi kopii"]["ansible.builtin.copy"]["content"]
+        self.assertIn("KillMode=mixed", service.splitlines())
+
+    def test_disable_stops_timer_then_service_but_preserves_recovery(self):
+        steps = PLAY["tasks"][0]["block"]
+        self.assertEqual(steps[0]["loop"], ["isa-pmm-backup.timer", "isa-pmm-backup.service"])
+        self.assertEqual(steps[1]["ansible.builtin.systemd"]["state"], "stopped")
+        self.assertEqual(set(steps[2]["loop"]), {"isa-pmm-backup.timer", "isa-pmm-backup.service"})
+        self.assertEqual(steps[-1]["ansible.builtin.systemd"],
+                         {"name": "isa-pmm-backup-recover.service", "state": "started"})
+        self.assertEqual(steps[-1]["when"], "pmm_backup_restart_pending.stat.exists")
 
 
 if __name__ == "__main__":

@@ -78,6 +78,7 @@
     # klastrze BEZ backupu nie ma czego mierzyc i pali sie wiecznie, zamieniajac
     # alerting w szum, ktory operator wycisza — a wtedy nie zadziala takze wtedy,
     # gdy naprawde bedzie mial racje.
+    # Retencja S3 ma osobne poswiadczenie, wynik i producenta (koordynator).
     # `requires_pmm_backup` — to samo dla warstwy: regula swiezosci kopii PMM
     # powstaje tylko, gdy platforma deklaruje monitoring.pmm.scheduled_backup.
     # `requires_restore_drill` — regula swiezosci drillu powstaje tylko, gdy
@@ -97,11 +98,15 @@
          else ((f15_cluster_rules
                 | rejectattr('requires_tls', 'defined')
                 | rejectattr('requires_backup', 'defined')
+                | rejectattr('requires_s3_retention', 'defined')
                 | rejectattr('requires_restore_drill', 'defined') | list)
                + (f15_cluster_rules | selectattr('requires_tls', 'defined') | list
                   if tls_full | bool else [])
                + (f15_cluster_rules | selectattr('requires_backup', 'defined') | list
                   if (backup | default({})).enabled | default(false) else [])
+               + (f15_cluster_rules | selectattr('requires_s3_retention', 'defined') | list
+                  if ((backup | default({})).enabled | default(false) | bool)
+                     and ((backup | default({})).destination | default('')) == 's3' else [])
                + (f15_cluster_rules | selectattr('requires_restore_drill', 'defined') | list
                   if restore_drill_enabled | bool else [])) }}
   pre_tasks:

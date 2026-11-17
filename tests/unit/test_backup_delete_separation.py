@@ -24,6 +24,7 @@ powrot `backend.prune()` do sciezki backupu natychmiast go wywala.
 """
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -226,6 +227,10 @@ class TestRetentionExecution(unittest.TestCase):
 
     def setUp(self):
         self.events = MagicMock()
+        metrics_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cfg = s3_config(metric_cluster_label="green-ops", scheduler_system_hostname=COORDINATOR)
+        self.cfg.paths.metric_file = metrics_dir / f"galera_backup-{CLUSTER}.prom"
+        self.metric_path = metrics_dir / f"galera_backup_retention-{CLUSTER}.prom"
 
     def _emitted(self):
         return [call.args[0] for call in self.events.emit.call_args_list]
@@ -234,11 +239,12 @@ class TestRetentionExecution(unittest.TestCase):
         write_backend = MagicMock()
         with patch.object(backup, "get_storage_backend") as factory:
             pipeline.run_retention(
-                s3_config(), WRITE_SECRETS, None, self.events, "s3", write_backend
+                self.cfg, WRITE_SECRETS, None, self.events, "s3", write_backend
             )
         factory.assert_not_called()
         write_backend.prune.assert_not_called()
         self.assertEqual(self._emitted(), [])
+        self.assertFalse(self.metric_path.exists())
 
     def test_coordinator_prunes_on_a_dedicated_backend(self):
         write_backend = MagicMock()
@@ -246,7 +252,7 @@ class TestRetentionExecution(unittest.TestCase):
         prune_backend.prune.return_value = 2
         with patch.object(backup, "get_storage_backend", return_value=prune_backend) as factory:
             pipeline.run_retention(
-                s3_config(), COORDINATOR_SECRETS, None, self.events, "s3", write_backend
+                self.cfg, COORDINATOR_SECRETS, None, self.events, "s3", write_backend
             )
 
         self.assertEqual(factory.call_args.kwargs.get("purpose"), "retention")
@@ -254,15 +260,35 @@ class TestRetentionExecution(unittest.TestCase):
         prune_backend.preflight.assert_called_once()
         self.assertEqual(prune_backend.prune.call_args.args[1], 14)
         self.assertIn("retention.success", self._emitted())
+        self.assertIn('galera_backup_retention_last_run_success{cluster="green-ops",coordinator="grg1"} 1',
+                      self.metric_path.read_text())
 
     def test_prune_failure_is_reported_and_never_raises(self):
         prune_backend = MagicMock()
         prune_backend.prune.side_effect = pipeline.BackupError("E_STORAGE", "denied")
         with patch.object(backup, "get_storage_backend", return_value=prune_backend):
             pipeline.run_retention(
-                s3_config(), COORDINATOR_SECRETS, None, self.events, "s3", MagicMock()
+                self.cfg, COORDINATOR_SECRETS, None, self.events, "s3", MagicMock()
             )
         self.assertIn("retention.failure", self._emitted())
+        self.assertIn('galera_backup_retention_last_run_success{cluster="green-ops",coordinator="grg1"} 0',
+                      self.metric_path.read_text())
+
+    def test_retention_preflight_failure_overwrites_stale_success(self):
+        prune_backend = MagicMock()
+        prune_backend.prune.return_value = 0
+        with patch.object(backup, "get_storage_backend", return_value=prune_backend), \
+                patch.object(backup.time, "time", return_value=1700000000) as clock:
+            pipeline.run_retention(self.cfg, COORDINATOR_SECRETS, None, self.events, "s3")
+            prune_backend.preflight.side_effect = pipeline.BackupError("E_STORAGE", "unavailable")
+            clock.return_value += 86400
+            pipeline.run_retention(self.cfg, COORDINATOR_SECRETS, None, self.events, "s3")
+
+        self.assertEqual(self.metric_path.read_text().splitlines(), [
+            'galera_backup_retention_last_run_success{cluster="green-ops",coordinator="grg1"} 0',
+            'galera_backup_retention_last_run_unixtime{cluster="green-ops",coordinator="grg1"} 1700086400',
+        ])
+        self.assertEqual(prune_backend.prune.call_count, 1)
 
     def test_non_s3_backend_keeps_pruning_on_its_own_mount(self):
         """SMB/filesystem nie maja rozdzielonych poswiadczen — kontrakt bez zmian."""

@@ -109,6 +109,18 @@ f15_cluster_rules:
     summary: "Last successful backup older than {{ backup_freshness_sla_hours }} hours (or freshness metric missing)"
     severity: "critical"
     noDataState: "Alerting"
+  - uid: "{{ f15_uid_prefix }}-s3-retention-failed"
+    requires_s3_retention: true
+    title: "Galera S3 retention failed"
+    # Wlasna etykieta koordynatora odcina textfile na poprzednim hoscie.
+    expr: >-
+      clamp_max(
+        ((max(galera_backup_retention_last_run_success{cluster="{{ cluster_label }}",coordinator={{ backup.scheduler.host | to_json }}}) or vector(0)) != bool 1)
+        + ((time() - (max(galera_backup_retention_last_run_unixtime{cluster="{{ cluster_label }}",coordinator={{ backup.scheduler.host | to_json }}}) or vector(0))) > bool ({{ backup_freshness_sla_hours }} * 3600)),
+        1)
+    summary: "Retencja S3 nie powiodła się albo nie ma świeżego wyniku. Sprawdź zdarzenia retention.* koordynatora kopii."
+    severity: "warning"
+    noDataState: "Alerting"
   # Swiezosc drillu ma DWA zrodla prawdy, bo sa dwie sciezki uruchomienia:
   #   * `isa_restore_test_last_success_unixtime` — publikuje f11_freshness na
   #     galera[0] (sciezka Ansible: `make cluster-restore-drill`),

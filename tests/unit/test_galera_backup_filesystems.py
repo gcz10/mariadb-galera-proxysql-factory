@@ -15,6 +15,27 @@ from galera_backup import pipeline  # noqa: E402
 
 
 class GaleraBackupFilesystemsTests(unittest.TestCase):
+    def _add_generation(self, cluster_dir, name, created, *, format_version=1, payload=b"payload"):
+        directory = cluster_dir / name
+        directory.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(payload).hexdigest()
+        (directory / "backup.tar.enc").write_bytes(payload)
+        (directory / "backup.sha256").write_text(f"{digest}  backup.tar.enc\n", encoding="utf-8")
+        (directory / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "format_version": format_version,
+                    "cluster_name": cluster_dir.name,
+                    "backup_name": name,
+                    "created_unixtime": created,
+                    "encrypted_sha256": digest,
+                    "encrypted_size_bytes": len(payload),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return directory
+
     def make_fake_findmnt_info(self, target: str, source: str = "/dev/sdb1", fstype: str = "nfs4", majmin: str = "8:17"):
         return {
             "target": target,
@@ -110,19 +131,8 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
 
             with patch.object(backend, "_get_mount_info", return_value=fake_mount):
                 backend.preflight()
-                backup_dir = mount_path / "claude-r10b" / backup_name
-                backup_dir.mkdir()
-                (backup_dir / "backup.tar.enc").write_bytes(b"v2-payload")
-                (backup_dir / "backup.sha256").write_text("fixture\n", encoding="utf-8")
-                (backup_dir / "metadata.json").write_text(
-                    json.dumps(
-                        {
-                            "format_version": 2,
-                            "cluster_name": "claude-r10b",
-                            "created_unixtime": 1785240000,
-                        }
-                    ),
-                    encoding="utf-8",
+                self._add_generation(
+                    mount_path / "claude-r10b", backup_name, 1785240000, format_version=2, payload=b"v2-payload"
                 )
 
                 artifact = backend.fetch_latest(root / "fetched")
@@ -132,6 +142,63 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                 json.loads(artifact.metadata_path.read_text(encoding="utf-8"))["format_version"],
                 2,
             )
+
+    def test_fetch_named_generation_ignores_unreadable_newer_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            older = "galera-claude-r10b-20260701-120000"
+            newer = "galera-claude-r10b-20260729-120000"
+            self._add_generation(root / "claude-r10b", older, 1000, payload=b"requested")
+            bad = self._add_generation(root / "claude-r10b", newer, 1785240000)
+            (bad / "metadata.json").write_text("{not-json", encoding="utf-8")
+
+            with patch.object(Path, "iterdir") as listing:
+                fetched = backend.fetch_latest(root / "work", backup_name=older)
+                listing.assert_not_called()
+            self.assertEqual(fetched.backup_name, older)
+            self.assertEqual(fetched.payload_path.read_bytes(), b"requested")
+            with self.assertRaisesRegex(pipeline.BackupError, "Unreadable metadata"):
+                backend.fetch_latest(root / "work")
+
+    def test_fetch_named_generation_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            chosen = "galera-claude-r10b-20260701-120000"
+            newest = "galera-claude-r10b-20260729-120000"
+            cluster_dir = root / "claude-r10b"
+            self._add_generation(cluster_dir, newest, 1785240000)
+            with self.assertRaisesRegex(pipeline.BackupError, f"No complete backup '{chosen}'"):
+                backend.fetch_latest(root / "work", backup_name=chosen)
+            directory = self._add_generation(cluster_dir, chosen, 1000)
+            (directory / "backup.sha256").unlink()
+            with self.assertRaisesRegex(pipeline.BackupError, f"No complete backup '{chosen}'"):
+                backend.fetch_latest(root / "work", backup_name=chosen)
+            self._add_generation(cluster_dir, chosen, 1000)
+            metadata = directory / "metadata.json"
+            original = json.loads(metadata.read_text(encoding="utf-8"))
+            for field, value in (("backup_name", newest), ("cluster_name", "foreign")):
+                with self.subTest(field=field):
+                    metadata.write_text(json.dumps({**original, field: value}), encoding="utf-8")
+                    with self.assertRaisesRegex(pipeline.BackupError, "metadata identity mismatch"):
+                        backend.fetch_latest(root / "work", backup_name=chosen)
+
+    def test_fetch_named_generation_rejects_invalid_name_before_mount_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            with patch.object(backend, "_verify_mount_identity") as mount:
+                for name in (
+                    "/galera-claude-r10b-20260729-120000",
+                    "galera-claude-r10b-20260729-120000/../other",
+                    "galera-claude-r10b-other-20260729-120000",
+                    "galera-claude-r10b-20260230-120000",
+                ):
+                    with self.subTest(name=name):
+                        with self.assertRaisesRegex(pipeline.BackupError, "Invalid backup name"):
+                            backend.fetch_latest(root / "work", backup_name=name)
+                mount.assert_not_called()
 
     def test_atomic_publication_and_partial_cleanup(self):
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as work_td:
@@ -207,27 +274,9 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
             cluster_dir = mount_path / "claude-r10b"
             cluster_dir.mkdir(parents=True)
 
-            # Old backup
-            old_dir = cluster_dir / "galera-claude-r10b-20260701-120000"
-            old_dir.mkdir()
-            old_meta = {
-                "format_version": 1,
-                "cluster_name": "claude-r10b",
-                "backup_name": "galera-claude-r10b-20260701-120000",
-                "created_unixtime": 1000,
-            }
-            (old_dir / "metadata.json").write_text(json.dumps(old_meta))
-
-            # New backup
-            new_dir = cluster_dir / "galera-claude-r10b-20260729-120000"
-            new_dir.mkdir()
-            new_meta = {
-                "format_version": 1,
-                "cluster_name": "claude-r10b",
-                "backup_name": "galera-claude-r10b-20260729-120000",
-                "created_unixtime": 1785240000,
-            }
-            (new_dir / "metadata.json").write_text(json.dumps(new_meta))
+            old_dir = self._add_generation(cluster_dir, "galera-claude-r10b-20260701-120000", 1000)
+            new_dir = self._add_generation(cluster_dir, "galera-claude-r10b-20260729-120000", 1785240000)
+            foreign = self._add_generation(cluster_dir, "galera-claude-r10b-other-20260701-120000", 1000)
 
             with patch.object(backend, "_get_mount_info", return_value=fake_mount):
                 now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
@@ -235,6 +284,85 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                 self.assertEqual(count, 1)
                 self.assertFalse(old_dir.exists())
                 self.assertTrue(new_dir.exists())
+                self.assertTrue(foreign.exists())
+
+    def test_retention_keeps_one_verified_generation_when_all_are_expired(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            cluster = root / "claude-r10b"
+            old = self._add_generation(cluster, "galera-claude-r10b-20260601-120000", 1000)
+            newest = self._add_generation(cluster, "galera-claude-r10b-20260701-120000", 2000)
+            now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
+
+            with patch.object(backend, "_verify_published_payload", wraps=backend._verify_published_payload) as verify:
+                self.assertEqual(backend.prune(now, retention_days=14), 1)
+                self.assertEqual([call.args[0] for call in verify.call_args_list], [newest.resolve()])
+            self.assertFalse(old.exists())
+            self.assertEqual(len(list(newest.iterdir())), 3)
+            self.assertEqual(backend.prune(now, retention_days=14), 0)
+
+    def test_retention_keeps_expired_survivor_when_fresh_payload_is_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            cluster = root / "claude-r10b"
+            old = self._add_generation(cluster, "galera-claude-r10b-20260601-120000", 1000)
+            survivor = self._add_generation(cluster, "galera-claude-r10b-20260701-120000", 2000)
+            fresh = self._add_generation(cluster, "galera-claude-r10b-20260729-120000", 1785240000)
+            (fresh / "backup.tar.enc").write_bytes(b"")
+
+            with self.assertRaisesRegex(pipeline.BackupError, "Listed payload size mismatch"):
+                backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+            self.assertFalse(old.exists())
+            self.assertTrue(survivor.exists())
+            self.assertTrue(fresh.exists())
+
+    def test_retention_leaves_generations_when_no_survivor_can_be_proven(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            cluster = root / "claude-r10b"
+            old = self._add_generation(cluster, "galera-claude-r10b-20260701-120000", 1000)
+            new = self._add_generation(cluster, "galera-claude-r10b-20260729-120000", 1785240000)
+            (old / "backup.tar.enc").write_bytes(b"corrupt")  # Same size, different digest.
+            (new / "backup.sha256").write_bytes(b"0" * 64 + b"  backup.tar.enc\n")
+
+            with self.assertRaisesRegex(pipeline.BackupError, "No verified backup survivor"):
+                backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+            self.assertTrue(old.exists())
+            self.assertTrue(new.exists())
+
+    def test_symlinked_payload_is_not_a_complete_generation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            cluster = root / "claude-r10b"
+            old = self._add_generation(cluster, "galera-claude-r10b-20260701-120000", 1000)
+            new = self._add_generation(cluster, "galera-claude-r10b-20260729-120000", 1785240000)
+            (new / "backup.tar.enc").unlink()
+            (new / "backup.tar.enc").symlink_to(old / "backup.tar.enc")
+
+            with self.assertRaisesRegex(pipeline.BackupError, "not a regular file"):
+                backend.fetch_latest(root / "work", backup_name=new.name)
+            with self.assertRaisesRegex(pipeline.BackupError, "not a regular file"):
+                backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+            self.assertTrue(old.exists())
+
+    def test_retention_does_not_delete_when_listing_fails_midstream(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = pipeline.FilesystemBackend(root, "", "claude-r10b")
+            old = self._add_generation(root / "claude-r10b", "galera-claude-r10b-20260701-120000", 1000)
+
+            def broken_listing(_):
+                yield old
+                raise OSError("mount went away")
+
+            with patch.object(Path, "iterdir", broken_listing), patch.object(pipeline.shutil, "rmtree") as delete:
+                with self.assertRaisesRegex(pipeline.BackupError, "mount went away"):
+                    backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+                delete.assert_not_called()
 
 
     def test_retention_prunes_abandoned_partial_dirs_but_spares_operator_data(self):
@@ -297,22 +425,9 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                 cluster_name="claude-r10b",
             )
             fake_mount = self.make_fake_findmnt_info(str(mount_path))
-            old_dir = (
-                mount_path
-                / "claude-r10b"
-                / "galera-claude-r10b-20260701-120000"
-            )
-            old_dir.mkdir(parents=True)
-            (old_dir / "metadata.json").write_text(
-                json.dumps(
-                    {
-                        "format_version": 1,
-                        "cluster_name": "claude-r10b",
-                        "created_unixtime": 1000,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            cluster = mount_path / "claude-r10b"
+            old_dir = self._add_generation(cluster, "galera-claude-r10b-20260701-120000", 1000)
+            self._add_generation(cluster, "galera-claude-r10b-20260729-120000", 1785240000)
 
             now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
             with patch.object(backend, "_get_mount_info", return_value=fake_mount):
@@ -340,22 +455,10 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
             )
             fake_mount = self.make_fake_findmnt_info(str(mount_path))
 
-            old_dir = (
-                mount_path
-                / "claude-r10b"
-                / "galera-claude-r10b-20260701-120000"
+            old_dir = self._add_generation(
+                mount_path / "claude-r10b", "galera-claude-r10b-20260701-120000", 1000
             )
-            old_dir.mkdir(parents=True)
-            (old_dir / "metadata.json").write_text(
-                json.dumps(
-                    {
-                        "format_version": 1,
-                        "cluster_name": "claude-r10b",
-                        "created_unixtime": 1000,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            (old_dir / "backup.sha256").unlink()
 
             now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
             with patch.object(backend, "_get_mount_info", return_value=fake_mount):
@@ -386,21 +489,8 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                         cluster_name="claude-r10b",
                     )
                     fake_mount = self.make_fake_findmnt_info(str(mount_path))
-                    old_dir = (
-                        mount_path
-                        / "claude-r10b"
-                        / "galera-claude-r10b-20260701-120000"
-                    )
-                    old_dir.mkdir(parents=True)
-                    (old_dir / "metadata.json").write_text(
-                        json.dumps(
-                            {
-                                "format_version": 1,
-                                "cluster_name": "claude-r10b",
-                                "created_unixtime": invalid_timestamp,
-                            }
-                        ),
-                        encoding="utf-8",
+                    old_dir = self._add_generation(
+                        mount_path / "claude-r10b", "galera-claude-r10b-20260701-120000", invalid_timestamp
                     )
 
                     with patch.object(backend, "_get_mount_info", return_value=fake_mount):
@@ -422,26 +512,8 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                         expected_fstype="nfs4",
                         cluster_name="claude-r10b",
                     )
-                    backup_dir = (
-                        mount_path
-                        / "claude-r10b"
-                        / "galera-claude-r10b-20260701-120000"
-                    )
-                    backup_dir.mkdir(parents=True)
-                    (backup_dir / "backup.tar.enc").write_bytes(b"old-data")
-                    (backup_dir / "backup.sha256").write_text(
-                        "sha256  backup.tar.enc\n",
-                        encoding="utf-8",
-                    )
-                    (backup_dir / "metadata.json").write_text(
-                        json.dumps(
-                            {
-                                "format_version": 1,
-                                "cluster_name": "claude-r10b",
-                                "created_unixtime": invalid_timestamp,
-                            }
-                        ),
-                        encoding="utf-8",
+                    self._add_generation(
+                        mount_path / "claude-r10b", "galera-claude-r10b-20260701-120000", invalid_timestamp
                     )
 
                     with self.assertRaises(pipeline.BackupError) as ctx:
@@ -468,6 +540,14 @@ class ManagedSMBTests(unittest.TestCase):
         }
         defaults.update(kwargs)
         return pipeline.SMBBackend(**defaults)
+
+    def test_fetch_forwards_explicit_selector_to_filesystem_backend(self):
+        smb = self._make_smb()
+        name = "galera-claude-r10b-20260701-120000"
+        work = Path("/tmp/backup-work")
+        with patch.object(smb.fs_backend, "fetch_latest") as fetch:
+            self.assertIs(smb.fetch_latest(work, backup_name=name), fetch.return_value)
+            fetch.assert_called_once_with(work, backup_name=name)
 
     def test_missing_cifs_module_diagnostic_without_mount(self):
         smb = self._make_smb(domain="DOMAIN")

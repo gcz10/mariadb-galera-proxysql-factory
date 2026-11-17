@@ -10,22 +10,29 @@ import stat
 import subprocess
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from ..config import validate_retention_days
-from ..crypto import SUPPORTED_FORMAT_VERSIONS
 from ..errors import BackupError, combine_failures
 from ..fsutil import file_sha256_and_size, remove_tree_or_raise
 from ..runner import CommandRunner
 from ..textutil import normalize_smb_source, sanitize_cluster_name, validate_smb_options
 from .artifacts import (
     ArtifactSet,
+    BACKUP_FILES,
+    CHECKSUM_READ_LIMIT,
     OWNER_MARKER_FORMAT_VERSION,
     DRILL_MARKER_FILENAME,
     PublishedArtifact,
-    metadata_unixtime,
+    backup_metadata_unixtime,
+    expired_generations_with_survivor,
+    is_backup_name,
+    payload_expectations,
+    raise_retention_failures,
+    validate_backup_name,
+    verify_checksum_sidecar,
 )
 
 
@@ -227,112 +234,165 @@ class FilesystemBackend:
                 raise
             raise failure
 
-    def fetch_latest(self, work_dir: Path) -> ArtifactSet:
+    @staticmethod
+    def _is_directory(path: Path) -> bool:
+        try:
+            return stat.S_ISDIR(path.lstat().st_mode)
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _backup_files(directory: Path) -> dict[str, os.stat_result]:
+        files = {}
+        for filename in BACKUP_FILES:
+            path = directory / filename
+            try:
+                details = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(details.st_mode):
+                raise BackupError("E_STORAGE", f"Backup path '{path}' is not a regular file")
+            files[filename] = details
+        return files
+
+    @staticmethod
+    def _backup_metadata(path: Path) -> dict[str, Any]:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BackupError("E_STORAGE", f"Unreadable metadata in '{path}': {exc}") from exc
+
+    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
+        if backup_name is not None:
+            validate_backup_name(backup_name, self.cluster_name)
         self._verify_mount_identity()
 
         cluster_dir = self.mount_point / self.cluster_name
-        if not cluster_dir.exists():
+        if not self._is_directory(cluster_dir):
             raise BackupError("E_STORAGE", f"Cluster directory '{cluster_dir}' does not exist")
 
+        children = cluster_dir.iterdir() if backup_name is None else [cluster_dir / backup_name]
         candidates = []
-        for child in cluster_dir.iterdir():
-            if child.is_dir() and child.name.startswith(f"galera-{self.cluster_name}-") and not child.name.startswith(".partial-"):
-                payload = child / "backup.tar.enc"
-                checksum = child / "backup.sha256"
-                metadata = child / "metadata.json"
-                if payload.exists() and checksum.exists() and metadata.exists():
-                    try:
-                        meta = json.loads(metadata.read_text(encoding="utf-8"))
-                        if meta.get("cluster_name") == self.cluster_name and meta.get("format_version") in SUPPORTED_FORMAT_VERSIONS:
-                            candidates.append((metadata_unixtime(meta, str(metadata)), child, meta))
-                    except BackupError:
-                        raise
-                    except Exception as exc:
-                        raise BackupError(
-                            "E_STORAGE",
-                            f"Unreadable metadata in '{metadata}'; refusing to silently fall back to an older backup: {exc}",
-                        )
+        for child in children:
+            if not is_backup_name(child.name, self.cluster_name) or not self._is_directory(child):
+                continue
+            if len(self._backup_files(child)) != len(BACKUP_FILES):
+                continue
+            metadata = child / "metadata.json"
+            meta = self._backup_metadata(metadata)
+            created = backup_metadata_unixtime(meta, child.name, self.cluster_name, str(metadata))
+            payload_expectations(meta, str(metadata))
+            candidates.append((created, child))
 
         if not candidates:
+            if backup_name is not None:
+                raise BackupError("E_STORAGE", f"No complete backup '{backup_name}' in filesystem mount '{self.mount_point}'")
             raise BackupError("E_STORAGE", f"No complete backups found in filesystem mount '{self.mount_point}' for cluster '{self.cluster_name}'")
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        best_ts, best_dir, best_meta = candidates[0]
-
+        _, chosen = max(candidates)
         work_dir.mkdir(parents=True, exist_ok=True)
-        dest_payload = work_dir / "backup.tar.enc"
-        dest_checksum = work_dir / "backup.sha256"
-        dest_metadata = work_dir / "metadata.json"
+        payload_path, checksum_path, metadata_path = (work_dir / filename for filename in BACKUP_FILES)
 
-        shutil.copy2(best_dir / "backup.tar.enc", dest_payload)
-        shutil.copy2(best_dir / "backup.sha256", dest_checksum)
-        shutil.copy2(best_dir / "metadata.json", dest_metadata)
+        shutil.copy2(chosen / "metadata.json", metadata_path)
+        meta = self._backup_metadata(metadata_path)
+        backup_metadata_unixtime(meta, chosen.name, self.cluster_name, str(metadata_path))
+        payload_expectations(meta, str(metadata_path))
+        shutil.copy2(chosen / "backup.sha256", checksum_path)
+        shutil.copy2(chosen / "backup.tar.enc", payload_path)
 
-        return ArtifactSet(
-            backup_name=best_dir.name,
-            payload_path=dest_payload,
-            checksum_path=dest_checksum,
-            metadata_path=dest_metadata,
-        )
+        return ArtifactSet(chosen.name, payload_path, checksum_path, metadata_path)
+
+    @staticmethod
+    def _verify_published_payload(
+        directory: Path,
+        listed_size: int,
+        expected_sha: str,
+        expected_size: int,
+    ) -> None:
+        payload = directory / "backup.tar.enc"
+        if listed_size != expected_size:
+            raise BackupError("E_STORAGE", f"Listed payload size mismatch for '{payload}'")
+        checksum = directory / "backup.sha256"
+        with checksum.open("rb") as checksum_file:
+            verify_checksum_sidecar(checksum_file.read(CHECKSUM_READ_LIMIT), expected_sha, str(checksum))
+        sha, size = file_sha256_and_size(payload)
+        if size != expected_size or sha != expected_sha:
+            raise BackupError("E_STORAGE", f"Read-back payload size or SHA-256 mismatch for '{payload}'")
+
+    @staticmethod
+    def _partial_mtime(path: Path) -> float:
+        def raise_walk_error(exc: OSError) -> None:
+            raise exc
+
+        newest = path.lstat().st_mtime
+        for directory, subdirs, files in os.walk(path, onerror=raise_walk_error):
+            for name in subdirs + files:
+                newest = max(newest, (Path(directory) / name).lstat().st_mtime)
+        return newest
 
     def prune(self, now: datetime, retention_days: int) -> int:
-        from datetime import timedelta
         retention_days = validate_retention_days(retention_days)
         self._verify_mount_identity()
 
         cluster_dir = self.mount_point / self.cluster_name
-        if not cluster_dir.exists():
-            return 0
-
+        try:
+            children = list(cluster_dir.iterdir()) if self._is_directory(cluster_dir) else []
+        except OSError as exc:
+            raise BackupError("E_STORAGE", f"Failed to list backup directory '{cluster_dir}': {exc}") from exc
         cutoff_ts = (now - timedelta(days=retention_days)).timestamp()
-        deleted_count = 0
+        published: dict[str, int] = {}
+        expected: dict[str, tuple[int, str, int]] = {}
+        expired_incomplete: dict[str, str] = {}
+        failures: list[str] = []
 
-        for child in cluster_dir.iterdir():
-            # Porzucone `.partial-*`: publikacja kopiuje payload, sume i metadane
-            # do katalogu tymczasowego i dopiero `os.replace` wystawia komplet
-            # (linie 168-200). Katalog FINALNY bez metadata.json z tej sciezki
-            # powstac nie moze, wiec retencja slusznie go nie rusza — ale
-            # `.partial-` po procesie zabitym w polowie ZOSTAJE NA ZAWSZE:
-            # sprzatanie przy publikacji trafia wylacznie w katalog o tej samej
-            # nazwie, a ta niesie znacznik czasu i nigdy sie nie powtarza.
-            # To jest odpowiednik prefiksow-sierot z backendu S3.
-            if child.is_dir() and child.name.startswith(f".partial-galera-{self.cluster_name}-"):
-                newest = max(
-                    [entry.stat().st_mtime for entry in child.rglob("*") if entry.is_file()]
-                    + [child.stat().st_mtime]
-                )
-                # Kopia wgrywana w tej chwili ma swieze pliki i musi przezyc.
-                if newest >= cutoff_ts:
-                    continue
-                remove_tree_or_raise(
-                    child,
-                    "E_STORAGE",
-                    "abandoned partial backup directory",
-                )
-                deleted_count += 1
+        for child in children:
+            name = child.name
+            partial = name.startswith(".partial-")
+            if not is_backup_name(name.removeprefix(".partial-"), self.cluster_name):
                 continue
-
-            if child.is_dir() and child.name.startswith(f"galera-{self.cluster_name}-"):
-                metadata = child / "metadata.json"
-                if not metadata.exists():
-                    # Katalog finalny bez metadanych nie pochodzi z publikacji
-                    # (rename jest atomowy i nastepuje PO metadanych), wiec to
-                    # material operatora. Retencja go NIE kasuje.
+            try:
+                if not self._is_directory(child):
                     continue
-                try:
-                    meta = json.loads(metadata.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    raise BackupError("E_STORAGE", f"Malformed metadata in '{metadata}' during retention: {exc}")
+                if partial:
+                    if self._partial_mtime(child) < cutoff_ts:
+                        expired_incomplete[name] = "abandoned partial backup directory"
+                    continue
+                files = self._backup_files(child)
+                if "metadata.json" not in files:
+                    # Publication is atomic: a final directory with no
+                    # metadata may be operator data, not a publication orphan.
+                    continue
+                metadata = child / "metadata.json"
+                meta = self._backup_metadata(metadata)
+                created = backup_metadata_unixtime(meta, name, self.cluster_name, str(metadata))
+                payload = payload_expectations(meta, str(metadata))
+                if len(files) == len(BACKUP_FILES):
+                    expected[name] = (files["backup.tar.enc"].st_size, *payload)
+                    published[name] = created
+                elif created < cutoff_ts:
+                    expired_incomplete[name] = "expired incomplete backup directory"
+            except (BackupError, OSError) as exc:
+                failures.append(f"{name}: {exc}")
 
-                created_ts = metadata_unixtime(meta, str(metadata))
-                if created_ts < cutoff_ts:
-                    remove_tree_or_raise(
-                        child,
-                        "E_STORAGE",
-                        "expired backup directory",
-                    )
-                    deleted_count += 1
+        expired = expired_generations_with_survivor(
+            published,
+            cutoff_ts,
+            lambda name: self._verify_published_payload(cluster_dir / name, *expected[name]),
+            failures,
+        )
+        deletions = {**expired_incomplete, **dict.fromkeys(expired, "expired backup directory")}
+        if deletions:
+            self._verify_mount_identity()
+        deleted_count = 0
+        for name, purpose in deletions.items():
+            try:
+                remove_tree_or_raise(cluster_dir / name, "E_STORAGE", purpose)
+            except (BackupError, OSError) as exc:
+                failures.append(f"{name}: {exc}")
+            else:
+                deleted_count += 1
 
+        raise_retention_failures(deleted_count, failures)
         return deleted_count
 
     # === Znacznik restore drill (patrz storage/artifacts.py) ===
@@ -666,8 +726,10 @@ class SMBBackend:
         except Exception as exc:
             self._reraise_after_cleanup(exc)
 
-    def fetch_latest(self, work_dir: Path) -> ArtifactSet:
+    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
         try:
+            if backup_name is not None:
+                return self.fs_backend.fetch_latest(work_dir, backup_name=backup_name)
             return self.fs_backend.fetch_latest(work_dir)
         except Exception as exc:
             self._reraise_after_cleanup(exc)

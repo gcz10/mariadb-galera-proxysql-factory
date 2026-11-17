@@ -12,33 +12,58 @@
 # Koszt: ~1-2 min bez metryk i alertow na kazdy przebieg — decyzja operatora
 # 2026-09-26 (raz w tygodniu).
 #
-# BEZPIECZENSTWO SERWISU: pmm-server wraca ZAWSZE (trap EXIT), takze po bledzie
-# archiwizacji lub przerwaniu; kopia do MinIO idzie dopiero po powrocie serwera,
-# wiec awaria MinIO nie przedluza przestoju monitoringu.
+# BEZPIECZENSTWO SERWISU: przed zatrzymaniem zapisujemy trwaly znacznik.
+# Trap EXIT probuje wznowic PMM po bledzie lub SIGTERM, a jednostka recovery
+# podejmuje zalegla probe przy starcie Dockera. Upload nastepuje po wznowieniu.
 #
 # WYNIK: metryki w katalogu textfile collectora pmm-agent na tym hoscie
 # (isa_pmm_backup_*), z ktorych regula isa-shared-pmm-backup-stale liczy wiek.
 set -Eeuo pipefail
 
-CONF=/etc/isa-pmm-backup/backup.env
-S3_ENV=/etc/isa-pmm-backup/s3.env
+CONFIG_DIR=/etc/isa-pmm-backup
+CONF="$CONFIG_DIR/backup.env"
+S3_ENV="$CONFIG_DIR/s3.env"
+RESTART_PENDING="$CONFIG_DIR/restart-pending"
 STAGING=/var/lib/isa-pmm-backup
 TEXTFILE_DIR=/usr/local/percona/pmm/collectors/textfile-collector/low-resolution
 METRICS="$TEXTFILE_DIR/isa_pmm_backup.prom"
+
+pmm_status() {
+  docker inspect pmm-server --format '{{.State.Status}}'
+}
+
+recover_pmm() {
+  [ -e "$RESTART_PENDING" ] || return 0
+  local status
+  status=$(pmm_status) || return 1
+  if [ "$status" != running ]; then
+    docker start pmm-server >/dev/null || return 1
+    status=$(pmm_status) || return 1
+    [ "$status" = running ] || { echo "isa-pmm-backup: pmm-server nie dziala po starcie" >&2; return 1; }
+  fi
+  rm -f "$RESTART_PENDING" && sync -f "$CONFIG_DIR"
+}
+
+exec 9>/run/lock/isa-pmm-backup.lock
+case "${1:-}" in
+  --recover)
+    flock 9
+    recover_pmm
+    exit 0
+    ;;
+  '') flock -n 9 || { echo "isa-pmm-backup: inny przebieg trwa" >&2; exit 1; } ;;
+  *) echo "isa-pmm-backup: nieznana opcja: $1" >&2; exit 2 ;;
+esac
 
 # shellcheck source=/dev/null
 . "$CONF"
 : "${PMM_BACKUP_BUCKET:?}" "${PMM_BACKUP_PLATFORM:?}" "${PMM_BACKUP_MC_IMAGE:?}"
 PMM_DATA_VOLUME=${PMM_DATA_VOLUME:-isa-pmm-data}
 
-exec 9>/run/lock/isa-pmm-backup.lock
-flock -n 9 || { echo "isa-pmm-backup: inny przebieg trwa" >&2; exit 1; }
-
 started=$(date +%s)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 name="pmm-${PMM_BACKUP_PLATFORM}-${stamp}.tar.gz"
 archive="$STAGING/$name"
-was_running=0
 stopped_at=0
 downtime=0
 
@@ -56,17 +81,13 @@ previous_success() {
   awk '/^isa_pmm_backup_last_success_unixtime /{print $2}' "$METRICS" 2>/dev/null || true
 }
 
-start_pmm() {
-  if [ "$was_running" = 1 ]; then
-    docker start pmm-server >/dev/null
-    downtime=$(( $(date +%s) - stopped_at ))
-    was_running=0
-  fi
-}
-
 on_exit() {
   local rc=$?
-  start_pmm || true
+  trap '' TERM INT
+  if ! recover_pmm; then
+    echo "isa-pmm-backup: nie udalo sie dokonczyc wznowienia PMM" >&2
+    [ "$rc" -ne 0 ] || rc=1
+  fi
   rm -f "$archive" "$archive.sha256"
   if [ "$rc" -ne 0 ]; then
     local last
@@ -84,15 +105,30 @@ isa_pmm_backup_last_failure_unixtime $(date +%s)
 EOF
     echo "isa-pmm-backup: porazka rc=$rc" >&2
   fi
+  exit "$rc"
 }
 trap on_exit EXIT
+# KillMode=mixed pozostawia klienta `docker stop` przy zyciu do jego powrotu,
+# zanim bash wykona trap. Nie mozemy potwierdzic wznowienia w trakcie stopu.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+recover_pmm
 
 pmm_image=$(docker inspect pmm-server --format '{{.Config.Image}}')
-if [ "$(docker inspect pmm-server --format '{{.State.Running}}')" = "true" ]; then
-  stopped_at=$(date +%s)
-  docker stop pmm-server >/dev/null
-  was_running=1
-fi
+pmm_state=$(pmm_status)
+case "$pmm_state" in
+  running)
+    # Pusty plik jest kompletny w chwili atomowego utworzenia (noclobber).
+    # Synchronizujemy tez wpis katalogu, zanim Docker dostanie polecenie stop.
+    (umask 077; set -C; : >"$RESTART_PENDING")
+    sync -f "$CONFIG_DIR"
+    stopped_at=$(date +%s)
+    docker stop pmm-server >/dev/null
+    ;;
+  created|exited) ;; # PMM juz zatrzymany — nie zaciagamy zobowiazania do startu.
+  *) echo "isa-pmm-backup: stan pmm-server $pmm_state nie pozwala na kopie" >&2; exit 1 ;;
+esac
 
 install -d -m 0700 "$STAGING"
 docker run --rm --user 0 --network none \
@@ -100,16 +136,17 @@ docker run --rm --user 0 --network none \
   --entrypoint /bin/sh "$pmm_image" -ceu \
   "tar -C /from -czf /to/$name . && cd /to && sha256sum $name > $name.sha256 && chmod 0600 /to/$name /to/$name.sha256"
 
-start_pmm
-
-# Serwer wrocil — reszta nie przedluza przestoju. Czekamy jednak na healthy,
-# zeby porazke startu zglosic TUTAJ, a nie dowiedziec sie o niej z ciszy.
-for _ in $(seq 1 60); do
-  [ "$(docker inspect pmm-server --format '{{.State.Health.Status}}')" = "healthy" ] && break
-  sleep 5
-done
-[ "$(docker inspect pmm-server --format '{{.State.Health.Status}}')" = "healthy" ] \
-  || { echo "isa-pmm-backup: pmm-server nie wrocil do healthy" >&2; exit 1; }
+if [ "$stopped_at" -ne 0 ]; then
+  recover_pmm
+  downtime=$(( $(date +%s) - stopped_at ))
+  # Czekamy na healthy przed wysylka, zeby zglosic blad wznowienia PMM.
+  for _ in $(seq 1 60); do
+    [ "$(docker inspect pmm-server --format '{{.State.Health.Status}}')" = "healthy" ] && break
+    sleep 5
+  done
+  [ "$(docker inspect pmm-server --format '{{.State.Health.Status}}')" = "healthy" ] \
+    || { echo "isa-pmm-backup: pmm-server nie wrocil do healthy" >&2; exit 1; }
+fi
 
 size=$(stat -c %s "$archive")
 mc() {

@@ -1,6 +1,8 @@
-import os
+import hashlib
 import json
+import os
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "roles" / "galera_backup" / "files"))
 
 from galera_backup import pipeline, restore  # noqa: E402
+from galera_backup.crypto import FORMAT_VERSION, encrypt_payload  # noqa: E402
+from galera_backup.storage.filesystem import FilesystemBackend  # noqa: E402
 
 
 class GaleraBackupRestoreTests(unittest.TestCase):
@@ -205,6 +209,82 @@ class GaleraBackupRestoreTests(unittest.TestCase):
             state = json.loads((cluster_dir / "state.json").read_text(encoding="utf-8"))
             self.assertIn("unmount failed", state["last_failure"]["error_message"])
             self.assertIn("another cluster", state["last_failure"]["error_message"])
+
+    def test_selected_restore_ignores_unreadable_newest_and_preserves_drill_evidence(self):
+        cluster = "claude-r10b"
+        generation = f"galera-{cluster}-20260701-020000"
+        key = "fixture-encryption-key"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            paths = {
+                "install_root": root, "cluster_dir": root / "runner",
+                "datadir": root / "datadir", "staging_root": root / "staging",
+                "socket": root / "db.sock", "metric_file": root / "unused.prom",
+            }
+            cfg = root / "config.json"
+            cfg.write_text(json.dumps({
+                "format_version": 1, "cluster_name": cluster, "local_role": "restore",
+                "paths": {name: str(value) for name, value in paths.items()},
+                "backend": {"type": "filesystem", "mount_point": str(root / "storage")},
+            }))
+            secrets = root / "secrets.env"
+            secrets.write_text(f'GALERA_BACKUP_ENCRYPTION_KEY="{key}"\n')
+            secrets.chmod(0o600)
+            paths["socket"].touch()
+            paths["cluster_dir"].mkdir()
+            state = paths["cluster_dir"] / "state.json"
+            state.write_text('{"last_success":{"command":"restore","unixtime":123}}\n')
+            prior_state = state.read_bytes()
+
+            mount = root / "storage"
+            chosen = mount / cluster / generation
+            chosen.mkdir(parents=True)
+            plaintext = root / "backup.tar"
+            sample = root / "table.ibd"
+            sample.write_bytes(b"older data")
+            with tarfile.open(plaintext, "w") as archive:
+                archive.add(sample, arcname=sample.name)
+            payload = chosen / "backup.tar.enc"
+            encrypt_payload(plaintext, payload, key)
+            encrypted_sha = hashlib.sha256(payload.read_bytes()).hexdigest()
+            (chosen / "backup.sha256").write_text(f"{encrypted_sha}  backup.tar.enc\n")
+            (chosen / "metadata.json").write_text(json.dumps({
+                "cluster_name": cluster, "backup_name": generation, "created_unixtime": 1000,
+                "format_version": FORMAT_VERSION,
+                "encrypted_sha256": encrypted_sha, "encrypted_size_bytes": payload.stat().st_size,
+                "plaintext_sha256": hashlib.sha256(plaintext.read_bytes()).hexdigest(),
+            }))
+            unreadable = mount / cluster / f"galera-{cluster}-20260702-020000"
+            unreadable.mkdir()
+            for name in ("backup.tar.enc", "backup.sha256", "metadata.json"):
+                (unreadable / name).write_bytes(b"not readable as a backup")
+
+            # Mount identity and MariaDB are external; storage selection, cipher,
+            # checksums and tar extraction all use the real runner.
+            with patch.object(FilesystemBackend, "_get_mount_info", return_value={"target": str(mount)}), \
+                    patch.object(restore, "CommandRunner") as command_runner, \
+                    patch.object(restore.os, "geteuid", return_value=1000), \
+                    patch.object(restore.subprocess, "Popen"), \
+                    patch.object(restore, "stop_standalone_server"), \
+                    patch.object(restore, "verify_restored_database", return_value=(1, 1, 1)):
+                def run_db(argv):
+                    if "--copy-back" in argv:
+                        extracted = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--target-dir=")))
+                        (paths["datadir"] / sample.name).write_bytes((extracted / sample.name).read_bytes())
+                    return 0, "", ""
+
+                command_runner.return_value.run.side_effect = run_db
+                pipeline.run_restore(cfg, secrets, cluster, True, backup_name=generation)
+                self.assertEqual((paths["datadir"] / sample.name).read_bytes(), b"older data")
+                self.assertEqual(state.read_bytes(), prior_state)
+                self.assertFalse((mount / cluster / "drill-state.json").exists())
+                self.assertFalse((root / f"galera_restore-{cluster}.prom").exists())
+
+                payload.write_bytes(b"damaged selected generation")
+                with self.assertRaisesRegex(pipeline.BackupError, "Encrypted payload size mismatch"):
+                    pipeline.run_restore(cfg, secrets, cluster, True, backup_name=generation)
+                self.assertEqual((paths["datadir"] / sample.name).read_bytes(), b"older data")
+                self.assertEqual(state.read_bytes(), prior_state)
 
     def test_tar_member_safety_validation(self):
         # Validate member check logic

@@ -116,6 +116,7 @@
       - /var/lib/isa-pmm-backup
       - /usr/local/sbin/isa-pmm-backup
       - /etc/systemd/system/isa-pmm-backup.service
+      - /etc/systemd/system/isa-pmm-backup-recover.service
       - /etc/systemd/system/isa-pmm-backup.timer
       - /usr/local/sbin/isa-docker-firewall
       - /etc/systemd/system/isa-docker-firewall.service

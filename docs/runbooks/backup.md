@@ -257,7 +257,7 @@ Usunięty klucz przestaje działać natychmiast. Configure tworzy nową parę i 
 
 - nadpisanie kopii kluczem zapisu tworzy nową wersję, a poprzednia zostaje odczytywalna jako niebieżąca;
 - skasowanie którejkolwiek wersji przed końcem blokady serwer odrzuca (`WORM protected`) każdemu poza rootem MinIO z `--bypass`;
-- `prune` po `retention_days` tworzy delete markery, więc kopie znikają z listy natychmiast, ale miejsce zwalnia dopiero ILM: wersje niebieżące po 1 dniu od utraty statusu bieżącej, ale nie wcześniej niż koniec blokady, oraz delete markery bez wersji. Licz się z zajętością do około `retention_days + 1` dnia ponad dotychczasową.
+- `prune` po `retention_days` tworzy delete markery dla wygasłych generacji zakwalifikowanych do usunięcia (z zachowaniem co najmniej jednej zweryfikowanej kopii). Z listy znikają natychmiast, ale miejsce zwalnia dopiero ILM: wersje niebieżące po 1 dniu od utraty statusu bieżącej, ale nie wcześniej niż koniec blokady, oraz delete markery bez wersji.
 
 Blokada chroni historię, nie wybór kopii do odtworzenia. Klucz zapisu może opublikować nowszą spójną kopię, a `fetch_latest` wybiera bieżące wersje.
 
@@ -282,6 +282,19 @@ make cluster-backup CLUSTER=<name>
 make cluster-restore-drill CLUSTER=<name> CONFIRM=yes
 ```
 
+Jeśli najnowsza generacja jest nieczytelna lub odtwarzasz wcześniejszy stan,
+podaj dokładną nazwę zachowanej kopii:
+
+```bash
+make cluster-restore-drill CLUSTER=<name> CONFIRM=yes \
+  ANSIBLE_OPTS='-e restore_backup_name=galera-<name>-YYYYmmdd-HHMMSS'
+```
+
+Runner przyjmuje ten sam identyfikator przez `restore <name> --confirm --backup-name <generation>`.
+Wskazana generacja podlega tej samej weryfikacji integralności; brak lub błąd
+kończy operację bez wyboru innej kopii. Wynik trafia do `events.jsonl`, ale nie
+odświeża dowodu odtwarzalności **najnowszej** kopii dla planowego drillu.
+
 Restore jest odrzucany bez `CONFIRM=yes`, na schedulerze lub na hoście należącym do grup `galera`/`proxysql`. Odtwarzany MariaDB działa standalone bez wsrep; runner wykonuje checksum, `mariadb-check --all-databases`, bezpieczną ekstrakcję tar i co najmniej jedno zapytanie do każdej tabeli użytkownika. Puste tabele są prawidłowe; brak baz lub tabel użytkownika nie jest.
 
 Wymóg "co najmniej jedna baza użytkownika" jest celowy — backup pustego serwera nie dowodzi odtwarzalności danych. Na klastrze z ruchem dane po prostu są. Świeżo postawiony klaster laboratoryjny jest jednak pusty i drill kończy się `E_INTEGRITY: Restored database contains zero user databases`, dopóki nie zapisano czegokolwiek. Do tego służy `make lab-seed-smoke CLUSTER=<name>` (`playbooks/lab_seed_smoke.yml`): zakłada `isa_test.restore_probe` z jednym wierszem, jest idempotentny (drugi przebieg raportuje `changed=0`) i odmawia pracy poza `cluster.profile: laboratory`. Nie jest wpięty w `f10_backup` ani `f10_restore` — automatyka wdrożeniowa nie zakłada schematów na klastrze z danymi.
@@ -296,7 +309,15 @@ backup.sha256
 metadata.json
 ```
 
-Backend filesystem publikuje przez katalog `.partial-*` i atomowy rename. S3 publikuje metadata jako ostatni obiekt, po zwrotnym odczycie i checksumie payloadu; porażka uploadu usuwa i ponownie sprawdza cały prefiks próby. Nieusuwalna pozostałość jest raportowana jako błąd cleanup, nie jako sukces. Retencja usuwa wyłącznie kompletne artefakty własnego klastra.
+Backend filesystem publikuje przez katalog `.partial-*` i atomowy rename. S3 publikuje metadane jako ostatni obiekt, po zwrotnym odczycie i weryfikacji sumy payloadu.
+
+Retencja usuwa przeterminowane generacje własnego klastra, ale przed usunięciem
+kompletnej kopii musi potwierdzić, że pozostaje inna kompletna generacja zgodna
+z metadanymi i sumą SHA-256. Jeśli wszystkie kopie są stare, zachowuje co
+najmniej jedną zweryfikowaną kopię niezależnie od wieku. Nie dowodzi to
+odtwarzalności bazy: do tego służy drill. Osierocone, wygasłe fragmenty nadal
+są sprzątane. W S3 błąd metadanych lub usuwania jednej generacji nie blokuje
+sprzątania niezależnych generacji; przebieg retencji zgłasza błąd.
 
 Każdy backend ma marker `galera-backup-owner.json`. Obcy `cluster_name`, uszkodzony albo brakujący marker blokuje operację (`E_OWNER_CONFLICT`); runner nie przejmuje cudzego katalogu lub bucketu. Dla zarządzanego MinIO marker tworzy configure z root credentials, a scoped konto może go wyłącznie czytać.
 
@@ -315,6 +336,7 @@ Każdy backend ma marker `galera-backup-owner.json`. Obcy `cluster_name`, uszkod
 | Lock | `/run/lock/galera-backup-<cluster>.lock` |
 | Staging | `/var/tmp/galera-backup/<cluster>/` |
 | Metryki node_exporter | `/var/lib/node_exporter/textfile_collector/galera_backup-<cluster>.prom` |
+| Metryki retencji S3 (tylko koordynator) | `/var/lib/node_exporter/textfile_collector/galera_backup_retention-<cluster>.prom` |
 
 ## Diagnostyka
 
@@ -340,3 +362,8 @@ Najczęstsze kody:
 | `E_RESTORE_CONFIRM` | Restore nie ma potwierdzenia albo działa na niedozwolonym hoście. |
 
 Po usunięciu przyczyny wykonaj ręczny backup, `lab-backup-verify` dla S3 oraz potwierdzany restore. Dwa alerty F15 obserwują osobno ostatnią porażkę (`galera_backup_last_run_success`) i wiek ostatniego sukcesu (`galera_backup_last_success_unixtime`); brak metryk krytycznych alarmuje.
+
+Alert **Galera S3 retention failed** sygnalizuje błąd, brak albo przeterminowanie
+wyniku retencji koordynatora. Udaną publikację kopii raportujemy niezależnie.
+Sprawdź `retention.*` w `events.jsonl` koordynatora: błąd wskazuje generację
+lub operację, której nie udało się wykonać.

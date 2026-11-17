@@ -26,6 +26,7 @@ cienkimi wrapperami. Ten test pilnuje kontraktu refaktoru:
 
 import os
 import re
+import runpy
 import unittest
 
 import jinja2
@@ -285,6 +286,11 @@ class PlatformTenancyDefaultsTests(unittest.TestCase):
         cls.env.filters["difference"] = (
             lambda seq, other: [item for item in seq if item not in set(other)]
         )
+        cls.env.filters["intersect"] = (
+            lambda seq, other: [item for item in seq if item in set(other)]
+        )
+        plugin = runpy.run_path(os.path.join(REPO, "playbooks", "filter_plugins", "mariadb_accounts.py"))
+        cls.env.filters["mariadb_account_hosts"] = plugin["mariadb_account_hosts"]
         cls.env.filters["unique"] = lambda seq: list(dict.fromkeys(seq))
         cls.env.filters["flatten"] = lambda seq: [
             item for sub in seq for item in (sub if isinstance(sub, list) else [sub])
@@ -351,6 +357,37 @@ class PlatformTenancyDefaultsTests(unittest.TestCase):
                 result,
                 "fcp1/fcp2 rejestruje warstwa wspolna — najemca zdublowalby eksportery",
             )
+
+    def test_account_cleanup_preserves_sources_after_both_f11_modes(self):
+        tasks = load_yaml(os.path.join(ROLE_TASKS, "monitor_account.yml"))
+        cleanup_loop = next(
+            task["loop"] for task in tasks
+            if task.get("ansible.mariadb.mariadb_user", {}).get("state") == "absent"
+        )
+        remote = "192.0.2.11"
+        for groups, cidrs, want in (
+            ([], [f"{remote}/32"], {remote}),
+            (["galera"], [], {"127.0.0.1"}),
+            (["restore"], [f"{remote}/32"], {remote}),
+        ):
+            with self.subTest(agent_groups=groups):
+                context = {
+                    "groups": self.GROUPS,
+                    "monitoring": {"agent_groups": groups},
+                    "network": {"monitoring_cidrs": cidrs},
+                }
+                context["pmm_agent_managed_hosts"] = self.eval_default("pmm_agent_managed_hosts", **context)
+                context["pmm_mysql_hosts"] = self.eval_default("pmm_mysql_hosts", **context)
+                accounts = {"%", "127.0.0.1", remote}
+                for mode in ("agent", "agentless"):
+                    desired = self.eval_default("pmm_monitor_account_hosts", pmm_mode=mode, **context)
+                    accounts.update(desired)
+                    remove = self.env.compile_expression(cleanup_loop[2:-2])(
+                        pmm_monitor_account_hosts=desired,
+                        pmm_monitor_host_rows={"stdout_lines": sorted(accounts)},
+                    )
+                    accounts.difference_update(remove)
+                self.assertEqual(accounts, want)
 
     def test_proxysql_role_variable_stays_deleted(self):
         defaults = read_text(ROLE_DEFAULTS)

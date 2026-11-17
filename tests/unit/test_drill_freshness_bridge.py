@@ -103,7 +103,10 @@ class TestDrillMarkerSurvivesStorage(unittest.TestCase):
                     {
                         "format_version": 1,
                         "cluster_name": CLUSTER,
+                        "backup_name": expired.name,
                         "created_unixtime": 1000,
+                        "encrypted_sha256": "a" * 64,
+                        "encrypted_size_bytes": 1,
                     }
                 ),
                 encoding="utf-8",

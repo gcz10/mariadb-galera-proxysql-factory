@@ -472,14 +472,15 @@ class F15EffectiveRulesTests(unittest.TestCase):
     def test_rules_follow_backup_and_schedule_combinations(self):
         source = BASE.read_alerts_source()
         cases = (
-            ("backup on, scheduled", True, SCHEDULED, True, True),
-            ("backup on, disabled", True, "disabled", True, False),
-            ("backup off, scheduled", False, SCHEDULED, False, False),
-            ("backup off, disabled", False, "disabled", False, False),
+            ("SMB backup on, scheduled", "smb", True, SCHEDULED, True, False),
+            ("S3 backup on, disabled", "s3", True, "disabled", False, True),
+            ("S3 backup off, scheduled", "s3", False, SCHEDULED, False, False),
+            ("backup off, disabled", "smb", False, "disabled", False, False),
         )
-        for label, backup_enabled, schedule, backup_rules, restore_rule in cases:
+        for label, destination, backup_rules, schedule, restore_rule, retention_rule in cases:
             with self.subTest(case=label):
-                config = declaration(backup_enabled=backup_enabled, schedule=schedule)
+                config = declaration(backup_enabled=backup_rules, schedule=schedule)
+                config["backup"]["destination"] = destination
                 cluster_label = config["monitoring"]["pmm"]["cluster_name"]
                 prefix = BASE.alert_uid_prefixes(cluster_label)[0] + "-"
                 rendered = self.render(config)
@@ -492,6 +493,7 @@ class F15EffectiveRulesTests(unittest.TestCase):
                 self.assertEqual(f"{prefix}restore-drill-stale" in rendered, restore_rule)
                 self.assertEqual(f"{prefix}backup-stale" in rendered, backup_rules)
                 self.assertEqual(f"{prefix}backup-failed" in rendered, backup_rules)
+                self.assertEqual(f"{prefix}s3-retention-failed" in rendered, retention_rule)
                 self.assertIn(f"{prefix}node-loss", rendered)
 
 
@@ -635,12 +637,14 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
         return f"{result.stdout}\n{result.stderr}\nrequests={self.grafana.requests}"
 
     @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
-    def test_cutover_to_disabled_drills_removes_the_managed_restore_rule(self):
+    def test_cutover_removes_only_ineligible_managed_drill_and_retention_rules(self):
         scheduled = declaration("laboratory", schedule=SCHEDULED)
+        scheduled["backup"]["destination"] = "s3"
         production = declaration("production", schedule="disabled")
         label = scheduled["monitoring"]["pmm"]["cluster_name"]
         source = BASE.read_alerts_source()
         stale_uid = BASE.alert_uid_prefixes(label)[0] + "-restore-drill-stale"
+        retention_uid = BASE.alert_uid_prefixes(label)[0] + "-s3-retention-failed"
         # Cudze reguly o tej samej przyrostkowej nazwie: inny klaster w tym samym
         # PMM oraz regula reczna tego klastra (bez `managed_by=ansible`).
         foreign = {
@@ -663,6 +667,14 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
             "reguly zalozone w PMM rozjechaly sie z oczekiwaniem sondy (drill planowany)",
         )
         self.assertIn(stale_uid, self.managed(label))
+        expr = self.grafana.rules[retention_uid]["data"][0]["model"]["expr"]
+        coordinator = scheduled["backup"]["scheduler"]["host"]
+        selector = f'{{cluster="{label}",coordinator="{coordinator}"}}'
+        for metric in (
+            "galera_backup_retention_last_run_success",
+            "galera_backup_retention_last_run_unixtime",
+        ):
+            self.assertIn(metric + selector, expr)
 
         second = self.run_f15(production)
         self.assertEqual(second.returncode, 0, self.diagnostics(second))
@@ -672,6 +684,7 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
             "reguly w PMM rozjechaly sie z oczekiwaniem sondy (drill wylaczony)",
         )
         self.assertNotIn(stale_uid, self.grafana.rules)
+        self.assertNotIn(retention_uid, self.grafana.rules)
         self.assertIn(
             ("DELETE", f"{FakeGrafana.RULES}/{stale_uid}"), self.grafana.requests
         )

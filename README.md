@@ -404,12 +404,25 @@ istnieje; jego powrotu pilnuje `make verify-proxysql-tenancy`.
 | `make platform-proxysql` | konfiguracja pary: TLS frontendu, tozsamosc admina, monitor |
 | `make platform-endpoint` | Keepalived VIP — **wylacznie tutaj**, nigdy z klastra |
 | `make platform-monitoring` | rejestracja wezlow i eksporterow w PMM |
-| `make platform-pmm-backup` | Timer kopii PMM do MinIO; uzgadnia regułę retencji ILM. Błąd odczytu ILM zatrzymuje konfigurację przed zmianą reguł; wyjątkiem jest potwierdzony brak konfiguracji w nowym buckecie. Samo uruchomienie celu nie wykonuje kopii ani nie zatrzymuje PMM. |
+| `make platform-pmm-backup` | Timer kopii PMM do MinIO; uzgadnia regułę retencji ILM. Błąd odczytu ILM zatrzymuje konfigurację przed zmianą reguł; wyjątkiem jest potwierdzony brak konfiguracji w nowym buckecie. Samo uruchomienie celu nie rozpoczyna kopii. |
 | `make platform-alerts` | reguly `isa-shared-*` |
 | `make platform-firewall-verify` | polityka firewalld warstwy + filtr ingress Dockera (ISC-5) — mierzy je wlasciciel hostow, nie najemca |
 | `make platform-verify` | sonda warstwy jako calosci |
 | `make platform-build` | wszystko powyzej jednym poleceniem |
 | `make platform-adopt CONFIRM=yes` | migracja: przejmuje wpisy PMM po bylym ownerze |
+
+**PMM po przerwanej kopii.** Przed zatrzymaniem działającego `pmm-server` skrypt
+zapisuje trwały znacznik `/etc/isa-pmm-backup/restart-pending`. Usuwa go dopiero,
+gdy Docker potwierdzi, że kontener działa. Przy starcie Dockera jednostka
+`isa-pmm-backup-recover.service` wznawia PMM tylko, jeśli znacznik istnieje.
+Nie uruchamia kopii ani PMM zatrzymanego przez operatora bez znacznika; pominięty
+termin kopii nie jest nadrabiany po restarcie hosta.
+
+Wycofanie `monitoring.pmm.scheduled_backup` zatrzymuje harmonogram i bieżącą
+kopię, a następnie sprawdza, czy trzeba wznowić PMM. Jednostka wznowienia
+pozostaje włączona. Jeśli wznowienie się nie powiedzie, zachowaj znacznik,
+sprawdź `journalctl -u isa-pmm-backup-recover.service` i po usunięciu przyczyny
+ponów próbę przez `systemctl start isa-pmm-backup-recover.service`.
 
 **Kolejnosc jest wymogiem: `platform-build` przed pierwszym `cluster-build`.**
 

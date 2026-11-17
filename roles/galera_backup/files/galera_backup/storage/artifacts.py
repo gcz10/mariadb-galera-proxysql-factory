@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+from ..crypto import SUPPORTED_FORMAT_VERSIONS
 from ..errors import BackupError
 
 OWNER_MARKER_FORMAT_VERSION = 1
+BACKUP_FILES = ("backup.tar.enc", "backup.sha256", "metadata.json")
+CHECKSUM_READ_LIMIT = 256
+_CLUSTER_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_TIMESTAMP = re.compile(r"[0-9]{8}-[0-9]{6}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass
@@ -37,6 +45,85 @@ def metadata_unixtime(meta: dict[str, Any], object_name: str) -> int:
             f"Invalid integer created_unixtime in metadata '{object_name}'",
         )
     return created_ts
+
+
+def is_backup_name(backup_name: str, cluster_name: str) -> bool:
+    prefix = f"galera-{cluster_name}-"
+    if not isinstance(backup_name, str) or not backup_name.startswith(prefix) or not _CLUSTER_NAME.fullmatch(cluster_name):
+        return False
+    suffix = backup_name[len(prefix):]
+    if not _TIMESTAMP.fullmatch(suffix):
+        return False
+    try:
+        datetime.strptime(suffix, "%Y%m%d-%H%M%S")
+    except ValueError:
+        return False
+    return True
+
+
+def validate_backup_name(backup_name: str, cluster_name: str) -> None:
+    if not is_backup_name(backup_name, cluster_name):
+        raise BackupError(
+            "E_STORAGE",
+            f"Invalid backup name {backup_name!r}; expected galera-{cluster_name}-YYYYMMDD-HHMMSS",
+        )
+
+
+def backup_metadata_unixtime(meta: Any, name: str, cluster: str, source: str) -> int:
+    if not isinstance(meta, dict):
+        raise BackupError("E_STORAGE", f"Expected a metadata object in '{source}'")
+    if meta.get("cluster_name") != cluster or meta.get("backup_name") != name:
+        raise BackupError("E_STORAGE", f"Backup metadata identity mismatch in '{source}'")
+    version = meta.get("format_version")
+    if type(version) is not int or version not in SUPPORTED_FORMAT_VERSIONS:
+        raise BackupError("E_STORAGE", f"Unsupported backup metadata format in '{source}'")
+    return metadata_unixtime(meta, source)
+
+
+def payload_expectations(meta: dict[str, Any], source: str) -> tuple[str, int]:
+    sha = meta.get("encrypted_sha256")
+    size = meta.get("encrypted_size_bytes")
+    if not isinstance(sha, str) or not _SHA256.fullmatch(sha) or type(size) is not int or size <= 0:
+        raise BackupError("E_STORAGE", f"Invalid encrypted payload size or SHA-256 in '{source}'")
+    return sha, size
+
+
+def verify_checksum_sidecar(checksum: bytes, expected_sha: str, source: str) -> None:
+    if len(checksum) >= CHECKSUM_READ_LIMIT or checksum.split() != [
+        expected_sha.encode("ascii"), b"backup.tar.enc",
+    ]:
+        raise BackupError("E_STORAGE", f"Checksum sidecar does not match backup metadata in '{source}'")
+
+
+def expired_generations_with_survivor(
+    published: dict[str, int],
+    cutoff_ts: float,
+    verify: Callable[[str], None],
+    failures: list[str],
+) -> list[str]:
+    expired = {name for name, created in published.items() if created < cutoff_ts}
+    if not expired:
+        return []
+    # Prefer a fresh generation if possible; otherwise keep the newest verified
+    # expired one. An unreadable/corrupt candidate is not a proven survivor.
+    for name in sorted(published, key=lambda name: (published[name], name), reverse=True):
+        expired.discard(name)
+        try:
+            verify(name)
+        except Exception as exc:
+            failures.append(f"{name}: survivor verification failed: {exc}")
+        else:
+            return sorted(expired)
+    failures.append("No verified backup survivor; no potentially complete backup was removed")
+    return []
+
+
+def raise_retention_failures(deleted: int, failures: list[str]) -> None:
+    if failures:
+        raise BackupError(
+            "E_STORAGE",
+            f"Retention failed after deleting {deleted} generation(s): {'; '.join(failures)}",
+        )
 
 
 # === Znacznik restore drill (ISC-36/37/49) ===

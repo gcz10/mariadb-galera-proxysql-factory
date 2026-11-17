@@ -377,6 +377,10 @@ class ClusterJoinBootstrapContractTests(unittest.TestCase):
 class ClusterRecoverSelectionLogicTests(unittest.TestCase):
     """Wykonuje wyrazenia selekcji z playbooka na macierzy stanow."""
 
+    HISTORY_UUID = "9acf4d34-acdb-11e6-bcc3-d3e36276629f"
+    OTHER_UUID = "37bb872a-ad73-11e6-819f-f3b71d9c5ada"
+    NIL_UUID = "00000000-0000-0000-0000-000000000000"
+
     @classmethod
     def setUpClass(cls):
         cls.plays = yaml.safe_load(
@@ -387,9 +391,6 @@ class ClusterRecoverSelectionLogicTests(unittest.TestCase):
         cls.env.filters["b64decode"] = lambda value: base64.b64decode(value).decode()
         cls.env.filters["regex_findall"] = (
             lambda value, pattern: re.findall(pattern, value)
-        )
-        cls.env.tests["search"] = (
-            lambda value, pattern: re.search(pattern, str(value)) is not None
         )
 
     @classmethod
@@ -411,27 +412,31 @@ class ClusterRecoverSelectionLogicTests(unittest.TestCase):
         return all(bool(cls.eval_expr(item, context)) for item in conditions)
 
     @classmethod
+    def grastate(cls, seqno, safe_to_bootstrap, uuid=None):
+        return (
+            "# GALERA saved state\n"
+            "version: 2.1\n"
+            f"uuid:    {cls.HISTORY_UUID if uuid is None else uuid}\n"
+            f"seqno:   {seqno}\n"
+            f"safe_to_bootstrap: {safe_to_bootstrap}\n"
+        )
+
+    @classmethod
     def state_results(cls, states):
         results = []
-        for index, (seqno, safe_to_bootstrap) in enumerate(states, start=1):
-            newline = chr(10)
-            content = newline.join(
-                [
-                    "# GALERA saved state",
-                    "version: 2.1",
-                    "uuid: abc",
-                    f"seqno: {seqno}",
-                    f"safe_to_bootstrap: {safe_to_bootstrap}",
-                ]
-            ) + newline
-            encoded = base64.b64encode(content.encode()).decode()
-            results.append({"item": f"gnode{index}", "content": encoded})
+        for index, state in enumerate(states, start=1):
+            result = {"item": f"gnode{index}"}
+            if state is not None:
+                content = state if isinstance(state, str) else cls.grastate(*state)
+                result["content"] = base64.b64encode(content.encode()).decode()
+            results.append(result)
         return results
 
     @classmethod
     def run_selection(cls, states, override=None):
         results = cls.state_results(states)
         context = {
+            **cls.plays[2].get("vars", {}),
             "groups": {"galera": [item["item"] for item in results]},
             "recover_grastate": {"results": results},
             "recover_state_file": "clusters/test/recover-bootstrap-node",
@@ -440,103 +445,190 @@ class ClusterRecoverSelectionLogicTests(unittest.TestCase):
         if override is not None:
             context["recover_bootstrap_node"] = override
 
-        failed_assert = None
-        flipped = False
+        actions = {
+            "ansible.builtin.set_fact": "set_fact",
+            "ansible.builtin.assert": "assert",
+            "ansible.builtin.lineinfile": "flip",
+            "ansible.builtin.copy": "publish",
+        }
+        effects = []
         for task in cls.selection_tasks:
-            set_fact = task.get("ansible.builtin.set_fact")
-            if set_fact is not None:
-                loop = task.get("loop")
-                items = (
-                    cls.eval_value(loop, context)
-                    if loop is not None
-                    else [None]
-                )
-                for item in items:
-                    local_context = dict(context)
-                    if item is not None:
-                        local_context["item"] = item
-                    if not cls.when_matches(task.get("when"), local_context):
-                        continue
-                    for key, value in set_fact.items():
-                        context[key] = cls.eval_value(value, local_context)
-                    if item is not None:
-                        local_context.update(context)
+            module = next((key for key in actions if key in task), None)
+            if module is None:
                 continue
+            action = actions[module]
+            loop = task.get("loop")
+            items = cls.eval_value(loop, context) if loop is not None else [None]
+            for item in items:
+                local_context = dict(context)
+                if loop is not None:
+                    local_context["item"] = item
+                for key, value in task.get("vars", {}).items():
+                    local_context[key] = (
+                        cls.eval_value(value, local_context)
+                        if isinstance(value, str) and value.startswith("{{")
+                        else value
+                    )
+                if not cls.when_matches(task.get("when"), local_context):
+                    continue
+                spec = task[module]
+                if action == "set_fact":
+                    context.update(
+                        (key, cls.eval_value(value, local_context))
+                        for key, value in spec.items()
+                    )
+                elif action == "assert":
+                    if not cls.when_matches(spec["that"], local_context):
+                        message = cls.env.from_string(spec["fail_msg"]).render(local_context)
+                        return context, effects, f"{task['name']}: {message}"
+                else:
+                    effects.append(action)
+        return context, effects, None
 
-            if not cls.when_matches(task.get("when"), context):
-                continue
+    def assert_selected(self, states, node, *, flipped, override=None):
+        facts, effects, failed = self.run_selection(states, override)
+        self.assertIsNone(failed)
+        self.assertEqual(facts["recover_bootstrap_choice"], node)
+        self.assertEqual(effects, ["flip", "publish"] if flipped else ["publish"])
 
-            assertion = task.get("ansible.builtin.assert")
-            if assertion is not None:
-                checks = assertion.get("that", [])
-                checks = checks if isinstance(checks, list) else [checks]
-                if not all(bool(cls.eval_expr(check, context)) for check in checks):
-                    failed_assert = task["name"]
-                    break
-                continue
+    def assert_refused(self, states, diagnostic, *, override=None):
+        facts, effects, failed = self.run_selection(states, override)
+        self.assertIsNotNone(failed)
+        self.assertIn(diagnostic, failed)
+        self.assertNotIn("recover_bootstrap_choice", facts)
+        self.assertEqual(effects, [])
+        return facts, failed
 
-            if task.get("ansible.builtin.lineinfile") is not None:
-                flipped = True
-
-        return context.get("recover_bootstrap_choice"), flipped, failed_assert
+    def assert_history_refused(self, states, diagnostic, *, override=None):
+        facts, failed = self.assert_refused(states, diagnostic, override=override)
+        self.assertNotIn("recover_stb_nodes", facts)
+        self.assertNotIn("recover_max_seqno", facts)
+        self.assertNotIn("recover_top_nodes", facts)
+        return failed
 
     def test_unique_safe_to_bootstrap_wins_over_seqno(self):
-        choice, flipped, failed = self.run_selection([(99, 0), (7, 1), (99, 0)])
-        self.assertEqual(choice, "gnode2")
-        self.assertFalse(flipped)
-        self.assertIsNone(failed)
+        self.assert_selected([(99, 0), (7, 1), (99, 0)], "gnode2", flipped=False)
 
     def test_unique_highest_seqno_is_selected_and_marked_safe(self):
-        choice, flipped, failed = self.run_selection([(5, 0), (8, 0), (7, 0)])
-        self.assertEqual(choice, "gnode2")
-        self.assertTrue(flipped)
-        self.assertIsNone(failed)
+        self.assert_selected([(5, 0), (8, 0), (7, 0)], "gnode2", flipped=True)
+
+    def test_same_uuid_with_uppercase_hex_and_crlf_is_the_same_history(self):
+        state = self.grastate(8, 0, self.HISTORY_UUID.upper()).replace("\n", "\r\n")
+        self.assert_selected([(5, 0), state, (7, 0)], "gnode2", flipped=True)
 
     def test_seqno_tie_fails_closed_and_requires_override(self):
-        choice, flipped, failed = self.run_selection([(8, 0), (8, 0), (7, 0)])
-        self.assertIsNone(choice)
-        self.assertFalse(flipped)
-        self.assertIn("Remis", failed)
+        self.assert_refused([(8, 0), (8, 0), (7, 0)], "Remis")
 
     def test_multiple_safe_nodes_fails_closed(self):
-        choice, flipped, failed = self.run_selection([(8, 1), (8, 1), (7, 0)])
-        self.assertIsNone(choice)
-        self.assertFalse(flipped)
-        self.assertIn("Remis", failed)
+        self.assert_refused([(8, 1), (8, 1), (7, 0)], "Remis")
 
     def test_explicit_override_wins_and_is_validated(self):
-        choice, flipped, failed = self.run_selection([(8, 0), (8, 0), (7, 0)], "gnode2")
-        self.assertEqual(choice, "gnode2")
-        self.assertTrue(flipped)
-        self.assertIsNone(failed)
+        self.assert_selected(
+            [(8, 0), (8, 0), (7, 0)], "gnode2", flipped=True, override="gnode2"
+        )
 
-    def test_malformed_seqno_fails_closed(self):
-        choice, flipped, failed = self.run_selection([(None, 0), (8, 0), (7, 0)])
-        self.assertIsNone(choice)
-        self.assertFalse(flipped)
-        self.assertIn("poprawny seqno", failed)
+    def test_unreadable_grastate_fails_closed(self):
+        _, failed = self.assert_refused([(5, 1), None, (7, 0)], "nie mozna odczytac")
+        self.assertIn("gnode2", failed)
+
+    def test_mixed_known_histories_fail_before_candidates_even_with_override(self):
+        states = [(3, 1), (8, 0), (90, 0, self.OTHER_UUID)]
+        for override in (None, "gnode1", "gnode3", "outside-inventory"):
+            with self.subTest(override=override):
+                failed = self.assert_history_refused(
+                    states, "Rozne UUID historii", override=override
+                )
+                self.assertIn(f"gnode1={self.HISTORY_UUID}", failed)
+                self.assertIn(f"gnode2={self.HISTORY_UUID}", failed)
+                self.assertIn(f"gnode3={self.OTHER_UUID}", failed)
+
+    def test_negative_seqno_in_different_known_history_cannot_be_overridden(self):
+        self.assert_history_refused(
+            [(-1, 0, self.OTHER_UUID), (8, 0), (7, 0)],
+            "Rozne UUID historii",
+            override="gnode1",
+        )
+
+    def test_nil_uuid_is_unknown_not_a_separate_history(self):
+        for states in (
+            [(-1, 0, self.NIL_UUID), (8, 0), (7, 0)],
+            [(90, 1, self.NIL_UUID), (8, 0), (7, 0)],
+            [(-1, 0, self.NIL_UUID)] * 3,
+        ):
+            for override in (None, "gnode1", "gnode2"):
+                with self.subTest(states=states, override=override):
+                    failed = self.assert_history_refused(
+                        states, "Nieznany UUID (nil)", override=override
+                    )
+                    self.assertIn(self.NIL_UUID, failed)
+                    self.assertIn("gnode1", failed)
+
+    def test_nil_does_not_hide_divergent_known_histories(self):
+        self.assert_history_refused(
+            [(-1, 0, self.NIL_UUID), (8, 0), (7, 0, self.OTHER_UUID)],
+            "Rozne UUID historii",
+            override="gnode1",
+        )
+
+    def test_absent_malformed_or_duplicate_uuid_is_not_accepted(self):
+        base = self.grastate(9, 1)
+        row = f"uuid:    {self.HISTORY_UUID}\n"
+        for replacement in (
+            "",
+            "uuid:\n",
+            "uuid: abc\n",
+            f"uuid: {self.HISTORY_UUID[:-1]}z\n",
+            f"uuid: {self.HISTORY_UUID}suffix\n",
+            f"uuid: {self.HISTORY_UUID} extra\n",
+            row + row,
+            row + "  uuid: malformed\n",
+        ):
+            with self.subTest(replacement=replacement):
+                failed = self.assert_history_refused(
+                    [base.replace(row, replacement), (8, 0), (7, 0)],
+                    "brak pojedynczego, poprawnego UUID",
+                    override="gnode1",
+                )
+                self.assertIn("gnode1", failed)
+                if replacement.strip():
+                    self.assertIn(replacement.strip().splitlines()[-1].strip(), failed)
+
+    def test_malformed_or_out_of_range_seqno_fails_closed(self):
+        for seqno in (None, "8junk", "8.5", "-2", "9223372036854775808", "9" * 20):
+            with self.subTest(seqno=seqno):
+                _, failed = self.assert_refused(
+                    [(seqno, 1), (8, 0), (7, 0)],
+                    "niepoprawny seqno",
+                    override="gnode1",
+                )
+                self.assertIn(f"gnode1 (UUID {self.HISTORY_UUID})", failed)
+
+    def test_malformed_safe_flag_and_duplicate_fields_fail_closed(self):
+        base = self.grastate(9, 1)
+        for state in (
+            self.grastate(9, 10),
+            self.grastate(9, "1 junk"),
+            base + "seqno: invalid\n",
+            base + "safe_to_bootstrap: 0\n",
+            base.rstrip("\n"),
+        ):
+            with self.subTest(state=state):
+                self.assert_refused(
+                    [state, (8, 0), (7, 0)],
+                    "niepoprawny seqno lub safe_to_bootstrap",
+                    override="gnode1",
+                )
 
     def test_negative_seqno_requires_wsrep_recover_without_override(self):
-        choice, flipped, failed = self.run_selection([(-1, 0), (8, 0), (7, 0)])
-        self.assertIsNone(choice)
-        self.assertFalse(flipped)
-        self.assertIn("wsrep-recover", failed)
+        self.assert_refused([(-1, 0), (8, 0), (7, 0)], "wsrep-recover")
 
-    def test_negative_seqno_accepts_explicit_recovered_node(self):
-        choice, flipped, failed = self.run_selection(
-            [(-1, 0), (8, 0), (7, 0)],
-            "gnode1",
-        )
-        self.assertEqual(choice, "gnode1")
-        self.assertTrue(flipped)
-        self.assertIsNone(failed)
-
+    def test_negative_seqno_accepts_explicit_recovered_node_of_same_history(self):
+        for states in ([(-1, 0), (8, 0), (7, 0)], [(-1, 0)] * 3):
+            with self.subTest(states=states):
+                self.assert_selected(states, "gnode1", flipped=True, override="gnode1")
 
     def test_explicit_lower_seqno_override_fails_closed(self):
-        choice, flipped, failed = self.run_selection([(5, 0), (8, 0), (7, 0)], "gnode3")
-        self.assertIsNone(choice)
-        self.assertFalse(flipped)
-        self.assertIn("Jawny override", failed)
+        self.assert_refused([(5, 0), (8, 0), (7, 0)], "Jawny override", override="gnode3")
 
 
 

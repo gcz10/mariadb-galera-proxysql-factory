@@ -20,7 +20,7 @@
 
 - name: "PMM — wspolne konto monitorujace MariaDB"
   ansible.builtin.include_tasks: monitor_account.yml
-  when: pmm_stage == 'monitor_account'
+  when: pmm_stage == 'monitor_account' and pmm_monitor_account_owner | bool
 
 - name: "PMM — rejestracja obiektow agentless"
   ansible.builtin.include_tasks: agentless_register.yml

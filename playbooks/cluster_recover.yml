@@ -8,15 +8,15 @@
 #   2. Zatrzymuje Galere SERIALNIE (serial:1). Czyste zamkniecie wezla jest
 #      warunkiem poprawnosci nastepnego kroku: grastate.dat dostaje ostateczny
 #      seqno dopiero po czystym zamknieciu.
-#   3. Wybiera wezel bootstrap JAWNIE, po odczycie grastate.dat wszystkich
-#      wezlow: jawny recover_bootstrap_node (operator, np. przy remisie),
-#      wezel z safe_to_bootstrap:1, albo wezel z UNIKALNYM najwyzszym seqno.
+#   3. Odczytuje grastate.dat wszystkich wezlow i wymaga jednego znanego UUID
+#      historii. Dopiero potem wybiera: jawny recover_bootstrap_node (np. przy
+#      remisie), wezel z safe_to_bootstrap:1 lub z UNIKALNYM najwyzszym seqno.
 #      Przy remisie STAJE i wymaga BOOTSTRAP_NODE — nie zgaduje.
 #      seqno:-1 to pozycja NIEZNANA, nieporownywalna: automat jej nie porownuje
 #      i nie wybiera na jej podstawie — bez jawnego BOOTSTRAP_NODE staje
 #      i kieruje operatora do mariadbd --wsrep-recover na KAZDYM wezle;
-#      wezel z -1 wolno wskazac jawnie dopiero PO recznym odzyskaniu
-#      i porownaniu pozycji przez operatora.
+#      wezel z -1 wolno wskazac jawnie dopiero PO odzyskaniu pozycji
+#      UUID:seqno ze wszystkich wezlow i porownaniu ich w tej samej historii.
 #
 # Celowo NIE bootstrapuje: to robi wylacznie kanoniczny playbooks/bootstrap.yml,
 # wywolany przez cel cluster-recover z bootstrap_node=<wybrany wezel> i
@@ -104,6 +104,8 @@
   become: true
   gather_facts: false
   any_errors_fatal: true
+  vars:
+    recover_nil_uuid: "00000000-0000-0000-0000-000000000000"
 
   tasks:
     - name: "Wymagaj jawnego pliku stanu i identyfikatora przebiegu"
@@ -126,54 +128,96 @@
       failed_when: false
       changed_when: false
 
-    - name: "Parsuj grastate.dat per wezel — osobne fakty: parseable / known / wartosc"
-      # Trzy rozdzielone fakty zamiast jednego zdominowanego domyslna wartoscia:
-      # seqno_parseable = token calkowitoliczbowy istnieje SYNTAKTYCZNIE,
-      # seqno_known     = pozycja ZNANA i porownywalna (nieujemna),
-      # seqno           = wartosc calkowita (uzywana dopiero po bramce parseable).
+    - name: "Kazdy wezel musi miec czytelny grastate.dat — nie zgadujemy"
+      ansible.builtin.assert:
+        that:
+          - item.content is defined
+        fail_msg: "{{ item.item }}: nie mozna odczytac grastate.dat. Zbadaj wezel i powtorz."
+      loop: "{{ recover_grastate.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: "Parsuj pelne i unikalne pola uuid, seqno i safe_to_bootstrap per wezel"
+      # Znajdz takze wiersze z bledna wartoscia, aby nie ukryc duplikatu.
+      # Galera odczytuje oddzielne tokeny i oczekuje zakonczenia wiersza.
+      vars:
+        recover_grastate_text: "{{ item.content | b64decode }}"
+        recover_field_line: '(?im)^[ \t\f\v\r]*%s[ \t]*:[^\n]*\n?'
+        recover_uuid_lines: "{{ recover_grastate_text | regex_findall(recover_field_line | format('uuid')) }}"
+        recover_seqno_lines: "{{ recover_grastate_text | regex_findall(recover_field_line | format('seqno')) }}"
+        recover_stb_lines: "{{ recover_grastate_text | regex_findall(recover_field_line | format('safe_to_bootstrap')) }}"
+        recover_uuid_values: >-
+          {{ recover_uuid_lines | first | default('')
+             | regex_findall('^uuid:[ \t]+([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})[ \t]*\r?\n$') }}
+        recover_seqno_values: >-
+          {{ recover_seqno_lines | first | default('')
+             | regex_findall('^seqno:[ \t]+(-?[0-9]{1,19})[ \t]*\r?\n$') }}
+        recover_stb_values: >-
+          {{ recover_stb_lines | first | default('')
+             | regex_findall('^safe_to_bootstrap:[ \t]+([01])[ \t]*\r?\n$') }}
       ansible.builtin.set_fact:
         recover_nodes_state: >-
           {{ recover_nodes_state | default([]) + [{
                'node': item.item,
-               'safe_to_bootstrap': (item.content | b64decode) is search('(?m)^safe_to_bootstrap:\s*1'),
-               'seqno_parseable': (item.content | b64decode) is search('(?m)^seqno:\s*-?\d+'),
-               'seqno_known': (((item.content | b64decode) is search('(?m)^seqno:\s*-?\d+')) and ((((item.content | b64decode) | regex_findall('(?m)^seqno:\s*(-?\d+)') | last | default('', true)) | int) >= 0)),
-               'seqno': (((item.content | b64decode) | regex_findall('(?m)^seqno:\s*(-?\d+)') | last | default('', true)) | int)
+               'uuid_lines': recover_uuid_lines | map('trim') | list,
+               'uuid_parseable': recover_uuid_lines | length == 1 and recover_uuid_values | length == 1,
+               'uuid': recover_uuid_values | first | default('') | lower,
+               'seqno_parseable': recover_seqno_lines | length == 1 and recover_seqno_values | length == 1,
+               'seqno': recover_seqno_values | first | default('-1') | int,
+               'stb_parseable': recover_stb_lines | length == 1 and recover_stb_values | length == 1,
+               'safe_to_bootstrap': recover_stb_values == ['1']
              }] }}
       loop: "{{ recover_grastate.results }}"
-      when: item.content is defined
+      loop_control:
+        label: "{{ item.item }}"
 
-    - name: "Kazdy wezel musi miec czytelny grastate.dat — nie zgadujemy"
+    - name: "Kazdy wezel musi miec pojedynczy poprawny UUID"
       ansible.builtin.assert:
         that:
-          - recover_nodes_state | length == groups['galera'] | length
+          - item.uuid_parseable
         fail_msg: >-
-          Brak odczytu grastate.dat z calego klastra (stan znany dla:
-          {{ recover_nodes_state | map(attribute='node') | list }}). Bez dowodu
-          stanu wybor wezla bootstrap bylby zgadywaniem — zbadaj wezly i powtorz.
+          {{ item.node }}: brak pojedynczego, poprawnego UUID w grastate.dat
+          (wiersze: {{ item.uuid_lines }}). Zabezpiecz stan i zbadaj wezel.
+      loop: "{{ recover_nodes_state }}"
+      loop_control:
+        label: "{{ item.node }}"
 
-    - name: "Kazdy wezel musi miec poprawny seqno — nie zgadujemy przy uszkodzonym grastate"
-      ansible.builtin.assert:
-        that:
-          - >-
-            recover_nodes_state | selectattr('seqno_parseable') | list | length
-            == groups['galera'] | length
-        fail_msg: >-
-          Co najmniej jeden grastate.dat nie zawiera poprawnego (calkowitoliczbowego)
-          seqno. Nie mozna bezpiecznie wybrac wezla bootstrap — napraw stan i powtorz.
-
-    - name: "Kazdy wezel musi miec seqno >= -1 — wartosc ponizej -1 to uszkodzony stan"
-      # -1 to jedyna dopuszczalna wartosc ujemna (pozycja nieznana po crashu).
-      # Wartosci ponizej -1 nie sa zadnym stanem Galerze znanym — odrzucamy zawsze.
+    - name: "Rozne UUID historii Galera blokuja recovery nawet przy BOOTSTRAP_NODE"
       ansible.builtin.assert:
         that:
           - >-
-            recover_nodes_state
-            | selectattr('seqno_parseable') | selectattr('seqno', 'lt', -1) | list | length == 0
+            recover_nodes_state | rejectattr('uuid', 'equalto', recover_nil_uuid)
+            | map(attribute='uuid') | unique | list | length <= 1
         fail_msg: >-
-          Co najmniej jeden grastate.dat ma seqno < -1 — to uszkodzony/niespojny
-          stan, nie pozycja do porownania. Nie mozna bezpiecznie wybrac wezla
-          bootstrap — zbadaj wezly (mariadbd --wsrep-recover) i powtorz.
+          Rozne UUID historii Galera:
+          {% for node in recover_nodes_state -%}
+          {{ node.node }}={{ node.uuid }}{{ ', ' if not loop.last else '.' }}
+          {% endfor -%}
+          Nie porownuj seqno miedzy historiami i nie wybieraj wiekszosci.
+          Zabezpiecz dane i ustal autorytatywna historie poza cluster-recover.
+
+    - name: "Nieznany UUID (nil) blokuje recovery nawet przy BOOTSTRAP_NODE"
+      ansible.builtin.assert:
+        that:
+          - recover_nodes_state | selectattr('uuid', 'equalto', recover_nil_uuid) | list | length == 0
+        fail_msg: >-
+          Nieznany UUID {{ recover_nil_uuid }} na wezlach:
+          {{ recover_nodes_state | selectattr('uuid', 'equalto', recover_nil_uuid) | map(attribute='node') | list }}.
+          Nil nie oznacza historii. Odzyskaj UUID:seqno na wszystkich wezlach
+          i postepuj zgodnie z runbookiem Total Outage.
+
+    - name: "Kazdy wezel musi miec poprawny seqno i safe_to_bootstrap"
+      ansible.builtin.assert:
+        that:
+          - item.seqno_parseable
+          - item.seqno >= -1 and item.seqno <= 9223372036854775807
+          - item.stb_parseable
+        fail_msg: >-
+          {{ item.node }} (UUID {{ item.uuid }}): niepoprawny seqno lub
+          safe_to_bootstrap w grastate.dat. Zabezpiecz stan i zbadaj wezel.
+      loop: "{{ recover_nodes_state }}"
+      loop_control:
+        label: "{{ item.node }}"
 
     - name: "Kandydaci: wezly z safe_to_bootstrap=1"
       ansible.builtin.set_fact:
@@ -183,22 +227,21 @@
       ansible.builtin.set_fact:
         recover_unknown_nodes: >-
           {{ recover_nodes_state
-             | selectattr('seqno_parseable')
              | selectattr('seqno', 'equalto', -1)
              | map(attribute='node') | list }}
 
     - name: "Najwyzszy ZNANY seqno w klastrze (-1 nigdy nie porownujemy)"
       ansible.builtin.set_fact:
         recover_max_seqno: >-
-          {{ recover_nodes_state | selectattr('seqno_known') | map(attribute='seqno') | list | max
-             if (recover_nodes_state | selectattr('seqno_known') | list | length > 0)
+          {{ recover_nodes_state | selectattr('seqno', 'ge', 0) | map(attribute='seqno') | list | max
+             if (recover_nodes_state | selectattr('seqno', 'ge', 0) | list | length > 0)
              else none }}
 
     - name: "Kandydaci: wezly ze znanym najwyzszym seqno"
       ansible.builtin.set_fact:
         recover_top_nodes: >-
           {{ recover_nodes_state
-             | selectattr('seqno_known')
+             | selectattr('seqno', 'ge', 0)
              | selectattr('seqno', 'equalto', recover_max_seqno | int)
              | map(attribute='node') | list }}
 
@@ -213,8 +256,9 @@
           Nieznana pozycja (seqno: -1) na wezlach: {{ recover_unknown_nodes }}.
           Wartosc -1 jest nieporownywalna — automat nie porownuje jej ani nie
           wybiera wezla bootstrap na jej podstawie. Uruchom mariadbd --wsrep-recover
-          na KAZDYM wezle klastra, porownaj odzyskane pozycje (Recovered position)
-          i wybierz wezel z NAJWYZSZA pozycja, a nastepnie powtorz z jawnym wyborem:
+          na KAZDYM wezle klastra i sprawdz pelne pozycje UUID:seqno (Recovered
+          position). Tylko przy tej samej znanej historii wybierz NAJWYZSZY seqno
+          i powtorz z jawnym wyborem:
           make cluster-recover CLUSTER=<klaster> CONFIRM=yes BOOTSTRAP_NODE=<wezel>.
       when: recover_bootstrap_node | default('') | length == 0
 
@@ -230,8 +274,8 @@
     - name: "Jawny override musi wskazywac bezpiecznego kandydata"
       # Dopuszczalni kandydaci jawni: safe_to_bootstrap=1, ZNANY najwyzszy seqno,
       # albo wezel z nieznana pozycja (-1) wskazany SWIADOMIE — dopiero po tym,
-      # jak operator odzyskal i porownal pozycje (wsrep-recover). Nizszego
-      # znanego seqno nie wymuszamy — to bylaby cicha utrata transakcji.
+      # jak operator odzyskal i porownal pozycje UUID:seqno w tej samej historii.
+      # Nizszego znanego seqno nie wymuszamy — to bylaby cicha utrata transakcji.
       ansible.builtin.assert:
         that:
           - >-
@@ -284,7 +328,7 @@
       # kanoniczny bootstrap.yml slusznie odmowi (ISC-65).
       ansible.builtin.lineinfile:
         path: /var/lib/mysql/grastate.dat
-        regexp: '(?i)^safe_to_bootstrap:\s*\d+'
+        regexp: '^safe_to_bootstrap:[ \t]+[01][ \t]*\r?$'
         line: "safe_to_bootstrap: 1"
       delegate_to: "{{ recover_bootstrap_choice }}"
       when: recover_bootstrap_choice not in recover_stb_nodes
@@ -314,7 +358,8 @@
         msg: >-
           Wezel bootstrap: {{ recover_bootstrap_choice }}
           (safe_to_bootstrap=1: {{ recover_stb_nodes | join(',') | default('brak', true) }};
-          seqno wezla: {{ recover_nodes_state | selectattr('node', 'equalto', recover_bootstrap_choice)
-          | map(attribute='seqno') | first }}).
+          UUID:seqno wezla: {{ chosen_state.uuid }}:{{ chosen_state.seqno }}).
           Bootstrap wykona kanoniczny playbooks/bootstrap.yml z
           bootstrap_node={{ recover_bootstrap_choice }}.
+      vars:
+        chosen_state: "{{ recover_nodes_state | selectattr('node', 'equalto', recover_bootstrap_choice) | first }}"

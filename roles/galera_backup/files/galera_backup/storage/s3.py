@@ -2,23 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import time
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from ..config import validate_retention_days
-from ..crypto import SUPPORTED_FORMAT_VERSIONS
 from ..errors import BackupError, combine_failures
 from ..fsutil import file_sha256_and_size
 from .artifacts import (
     ArtifactSet,
+    BACKUP_FILES,
+    CHECKSUM_READ_LIMIT,
     OWNER_MARKER_FORMAT_VERSION,
     DRILL_MARKER_S3_PREFIX,
     PublishedArtifact,
-    metadata_unixtime,
+    backup_metadata_unixtime,
+    expired_generations_with_survivor,
+    is_backup_name,
+    payload_expectations,
+    raise_retention_failures,
+    validate_backup_name,
+    verify_checksum_sidecar,
 )
 
 
@@ -59,22 +68,21 @@ class S3Backend:
                 raise BackupError("E_STORAGE_AUTH", f"Failed to initialize MinIO client: {exc}")
         return self._client
 
-    def _get_json(self, key: str) -> dict:
-        """Odczytaj obiekt JSON, ZAWSZE zamykając odpowiedź.
-
-        get_object zwraca strumień HTTP; dokumentacja SDK (7.x) wymaga po
-        odczycie `close()` + `release_conn()` — inaczej każde czytanie
-        metadanych (preflight, fetch_latest, prune, znacznik drillu) wycieka
-        jednym połączeniem z puli urllib3. Wyjątki SDK propagują bez zmian:
-        wołający mapują własne kody błędów (E_OWNER_CONFLICT, E_STORAGE,
-        brak znacznika drillu = None).
-        """
+    @contextmanager
+    def _open_object(self, key: str) -> Iterator[Any]:
+        """Return the HTTP stream and always release its pooled connection."""
         resp = self.client.get_object(self.bucket, key)
         try:
-            return json.loads(resp.read().decode("utf-8"))
+            yield resp
         finally:
-            resp.close()
-            resp.release_conn()
+            try:
+                resp.close()
+            finally:
+                resp.release_conn()
+
+    def _get_json(self, key: str) -> dict:
+        with self._open_object(key) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def preflight(self) -> None:
         try:
@@ -321,113 +329,143 @@ class S3Backend:
             unixtime=unixtime,
         )
 
-    def fetch_latest(self, work_dir: Path) -> ArtifactSet:
-        cluster_prefix = f"galera-{self.cluster_name}-"
-        all_objs = list(self.client.list_objects(self.bucket, prefix=cluster_prefix, recursive=True))
+    def _list_generations(self, prefix: str) -> dict[str, dict[str, Any]]:
+        generations: dict[str, dict[str, Any]] = {}
+        try:
+            for obj in self.client.list_objects(self.bucket, prefix=prefix, recursive=True):
+                key = obj.object_name
+                if not isinstance(key, str) or not key.startswith(prefix):
+                    raise ValueError(f"unexpected object key {key!r}")
+                name, delimiter, filename = key.partition("/")
+                if delimiter and (name in generations or is_backup_name(name, self.cluster_name)):
+                    generations.setdefault(name, {})[filename] = obj
+        except Exception as exc:
+            raise BackupError(
+                "E_STORAGE",
+                f"Failed to list S3 backup objects in '{self.bucket}/{prefix}': {exc}",
+            ) from exc
+        return generations
 
-        prefixes: dict[str, dict[str, Any]] = {}
-        for o in all_objs:
-            obj_name = getattr(o, "object_name", "")
-            parts = obj_name.split("/")
-            if len(parts) >= 2:
-                b_prefix = parts[0]
-                fname = parts[1]
-                prefixes.setdefault(b_prefix, {})[fname] = o
+    def _backup_metadata(self, key: str) -> dict[str, Any]:
+        try:
+            return self._get_json(key)
+        except Exception as exc:
+            raise BackupError("E_STORAGE", f"Unreadable metadata in '{key}': {exc}") from exc
 
+    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
+        if backup_name is not None:
+            validate_backup_name(backup_name, self.cluster_name)
+        prefix = f"{backup_name}/" if backup_name is not None else f"galera-{self.cluster_name}-"
+        generations = self._list_generations(prefix)
         candidates = []
-        for b_prefix, files in prefixes.items():
-            if "backup.tar.enc" in files and "backup.sha256" in files and "metadata.json" in files:
-                meta_key = f"{b_prefix}/metadata.json"
-                try:
-                    meta = self._get_json(meta_key)
-                    if meta.get("cluster_name") == self.cluster_name and meta.get("format_version") in SUPPORTED_FORMAT_VERSIONS:
-                        candidates.append((metadata_unixtime(meta, meta_key), b_prefix, meta))
-                except BackupError:
-                    raise
-                except Exception as exc:
-                    raise BackupError(
-                        "E_STORAGE",
-                        f"Unreadable metadata in '{meta_key}'; refusing to silently fall back to an older backup: {exc}",
-                    )
+        for name, files in generations.items():
+            if not all(filename in files for filename in BACKUP_FILES):
+                continue
+            key = f"{name}/metadata.json"
+            meta = self._backup_metadata(key)
+            created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
+            payload_expectations(meta, key)
+            candidates.append((created, name))
 
         if not candidates:
+            if backup_name is not None:
+                raise BackupError("E_STORAGE", f"No complete backup '{backup_name}' in S3 bucket '{self.bucket}'")
             raise BackupError("E_STORAGE", f"No complete backups found in S3 bucket '{self.bucket}' for cluster '{self.cluster_name}'")
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        best_ts, best_prefix, best_meta = candidates[0]
-
+        _, chosen = max(candidates)
         work_dir.mkdir(parents=True, exist_ok=True)
-        payload_path = work_dir / "backup.tar.enc"
-        checksum_path = work_dir / "backup.sha256"
-        metadata_path = work_dir / "metadata.json"
+        payload_path, checksum_path, metadata_path = (work_dir / filename for filename in BACKUP_FILES)
 
-        self.client.fget_object(self.bucket, f"{best_prefix}/backup.tar.enc", str(payload_path))
-        self.client.fget_object(self.bucket, f"{best_prefix}/backup.sha256", str(checksum_path))
-        self.client.fget_object(self.bucket, f"{best_prefix}/metadata.json", str(metadata_path))
+        self.client.fget_object(self.bucket, f"{chosen}/metadata.json", str(metadata_path))
+        try:
+            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BackupError("E_STORAGE", f"Unreadable fetched metadata in '{metadata_path}': {exc}") from exc
+        backup_metadata_unixtime(meta, chosen, self.cluster_name, str(metadata_path))
+        payload_expectations(meta, str(metadata_path))
+        self.client.fget_object(self.bucket, f"{chosen}/backup.sha256", str(checksum_path))
+        self.client.fget_object(self.bucket, f"{chosen}/backup.tar.enc", str(payload_path))
 
-        return ArtifactSet(
-            backup_name=best_prefix,
-            payload_path=payload_path,
-            checksum_path=checksum_path,
-            metadata_path=metadata_path,
-        )
+        return ArtifactSet(chosen, payload_path, checksum_path, metadata_path)
+
+    def _verify_published_payload(
+        self,
+        name: str,
+        payload_obj: Any,
+        expected_sha: str,
+        expected_size: int,
+    ) -> None:
+        payload_key = f"{name}/backup.tar.enc"
+        listed_size = getattr(payload_obj, "size", None)
+        if listed_size is not None and listed_size != expected_size:
+            raise BackupError("E_STORAGE", f"Listed payload size mismatch for '{payload_key}'")
+        checksum_key = f"{name}/backup.sha256"
+        with self._open_object(checksum_key) as resp:
+            verify_checksum_sidecar(resp.read(CHECKSUM_READ_LIMIT), expected_sha, checksum_key)
+
+        digest = hashlib.sha256()
+        size = 0
+        with self._open_object(payload_key) as resp:
+            while chunk := resp.read(1024 * 1024):
+                size += len(chunk)
+                if size > expected_size:
+                    break
+                digest.update(chunk)
+        if size != expected_size or digest.hexdigest() != expected_sha:
+            raise BackupError("E_STORAGE", f"Read-back payload size or SHA-256 mismatch for '{payload_key}'")
 
     def prune(self, now: datetime, retention_days: int) -> int:
-        from datetime import timedelta
         retention_days = validate_retention_days(retention_days)
-        cluster_prefix = f"galera-{self.cluster_name}-"
-        all_objs = list(self.client.list_objects(self.bucket, prefix=cluster_prefix, recursive=True))
-
-        prefixes: dict[str, list[Any]] = {}
-        for o in all_objs:
-            obj_name = getattr(o, "object_name", "")
-            parts = obj_name.split("/")
-            if len(parts) >= 2:
-                b_prefix = parts[0]
-                prefixes.setdefault(b_prefix, []).append(o)
-
+        generations = self._list_generations(f"galera-{self.cluster_name}-")
         cutoff_ts = (now - timedelta(days=retention_days)).timestamp()
-        deleted_count = 0
+        published: dict[str, int] = {}
+        expected: dict[str, tuple[str, int]] = {}
+        expired_incomplete: list[str] = []
+        failures: list[str] = []
 
-        for b_prefix, obj_list in prefixes.items():
-            meta_key = f"{b_prefix}/metadata.json"
-            meta_objs = [o for o in obj_list if getattr(o, "object_name", "") == meta_key]
-            if not meta_objs:
-                # Prefiks BEZ metadanych to niedokonczona publikacja: proces
-                # zginal miedzy wgraniem payloadu a metadanymi (SIGKILL, OOM,
-                # padniety host). Samo `continue` znaczylo "nigdy nie kasuj" —
-                # takie prefiksy rosly w buckecie bez konca, bo zaden pozniejszy
-                # przebieg juz ich nie dotykal. Kasujemy je po tym samym oknie
-                # retencji co kopie kompletne, liczonym od NAJMLODSZEGO obiektu,
-                # zeby nie ruszyc wgrywania trwajacego w tej chwili.
-                newest = max(
-                    (
-                        getattr(o, "last_modified", None).timestamp()
-                        for o in obj_list
-                        if getattr(o, "last_modified", None) is not None
-                    ),
-                    default=None,
-                )
-                if newest is None or newest >= cutoff_ts:
-                    continue
-                for item_name in (getattr(o, "object_name", "") for o in obj_list):
-                    if item_name:
-                        self.client.remove_object(self.bucket, item_name)
-                deleted_count += 1
-                continue
+        for name, files in generations.items():
             try:
-                meta = self._get_json(meta_key)
+                if "metadata.json" not in files:
+                    # Without completion metadata the prefix is unpublished.
+                    # Keep it until even its newest object is old enough.
+                    newest = max(obj.last_modified.timestamp() for obj in files.values())
+                    if newest < cutoff_ts:
+                        expired_incomplete.append(name)
+                    continue
+                key = f"{name}/metadata.json"
+                meta = self._backup_metadata(key)
+                created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
+                payload = payload_expectations(meta, key)
+                if all(filename in files for filename in BACKUP_FILES):
+                    expected[name] = payload
+                    published[name] = created
+                elif created < cutoff_ts:
+                    expired_incomplete.append(name)
             except Exception as exc:
-                raise BackupError("E_STORAGE", f"Malformed metadata in '{meta_key}' during retention: {exc}")
+                failures.append(f"{name}: {exc}")
 
-            created_ts = metadata_unixtime(meta, meta_key)
-            if created_ts < cutoff_ts:
-                del_list = [getattr(o, "object_name", "") for o in obj_list]
-                for item_name in del_list:
-                    if item_name:
-                        self.client.remove_object(self.bucket, item_name)
+        expired = expired_generations_with_survivor(
+            published,
+            cutoff_ts,
+            lambda name: self._verify_published_payload(
+                name, generations[name]["backup.tar.enc"], *expected[name]
+            ),
+            failures,
+        )
+        deleted_count = 0
+        for name in expired_incomplete + expired:
+            try:
+                # S3 cannot delete a generation atomically. Stop at its first
+                # failure and delete the payload last so earlier failures leave
+                # the payload intact. Independent generations can still expire.
+                for filename in sorted(generations[name], key=lambda filename: filename == "backup.tar.enc"):
+                    self.client.remove_object(self.bucket, f"{name}/{filename}")
+            except Exception as exc:
+                failures.append(f"{name}: failed to delete '{filename}': {exc}")
+            else:
                 deleted_count += 1
 
+        raise_retention_failures(deleted_count, failures)
         return deleted_count
 
     # === Znacznik restore drill (patrz storage/artifacts.py) ===

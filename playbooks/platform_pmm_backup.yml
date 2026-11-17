@@ -2,8 +2,8 @@
 # Platforma: cykliczna kopia danych PMM do zarzadzanego MinIO (make platform-pmm-backup).
 #
 # Deklaracja: monitoring.pmm.scheduled_backup w platform.yml. Brak deklaracji
-# = zadnego harmonogramu; playbook wtedy USUWA timer, zeby wycofanie pola
-# z definicji realnie wylaczalo kopie, a nie zostawialo osierocony cron.
+# = zadnego harmonogramu; playbook usuwa timer i zatrzymuje ewentualna kopie.
+# Jednostka wznowienia pozostaje w razie zaleglego startu PMM.
 #
 # Model poswiadczen (ten sam kierunek co kopie najemcow, docs/runbooks/backup.md):
 #   * klucz na hoscie ma WYLACZNIE ListBucket + Put/Get na obiekty `pmm-*`,
@@ -27,6 +27,7 @@
     pmm_backup_bucket: "{{ platform.name }}-pmm-backups"
     pmm_backup_key_name: "pmm-backup-{{ platform.name }}"
     pmm_backup_mc: "{{ lock.minio.mc_image }}@{{ lock.minio.mc_image_digest }}"
+    pmm_backup_restart_marker: /etc/isa-pmm-backup/restart-pending
   pre_tasks:
     - name: "Zaladuj lockfile platformy (obraz mc)"
       ansible.builtin.include_vars:
@@ -54,20 +55,54 @@
     - name: "Wycofaj harmonogram, gdy definicja go nie deklaruje"
       when: not (pmm_backup_enabled | bool)
       block:
-        - name: "Zatrzymaj i wylacz timer kopii PMM"
-          ansible.builtin.systemd:
-            name: isa-pmm-backup.timer
-            state: stopped
-            enabled: false
-          failed_when: false
+        - name: "Sprawdz, ktore jednostki harmonogramu PMM sa zainstalowane"
+          ansible.builtin.stat:
+            path: "/etc/systemd/system/{{ item }}"
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          loop:
+            - isa-pmm-backup.timer
+            - isa-pmm-backup.service
+          register: pmm_backup_schedule_units
 
-        - name: "Usun jednostki kopii PMM"
+        - name: "Wylacz timer i zatrzymaj trwajaca kopie PMM"
+          ansible.builtin.systemd:
+            name: "{{ item.item }}"
+            state: stopped
+            enabled: "{{ false if item.item == 'isa-pmm-backup.timer' else omit }}"
+          loop: "{{ pmm_backup_schedule_units.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: item.stat.exists
+
+        - name: "Usun jednostki harmonogramu PMM"
           ansible.builtin.file:
             path: "/etc/systemd/system/{{ item }}"
             state: absent
           loop:
             - isa-pmm-backup.service
             - isa-pmm-backup.timer
+          notify: Przeladuj systemd po usunieciu harmonogramu PMM
+
+        - name: "Zastosuj usuniecie jednostek przed ewentualnym wznowieniem PMM"
+          ansible.builtin.meta: flush_handlers
+
+        # Recovery i jego skrypt pozostaja zainstalowane, takze gdy ponizsza
+        # proba sie nie powiedzie albo wycofanie zostanie przerwane.
+        - name: "Sprawdz znacznik zaleglego wznowienia PMM"
+          ansible.builtin.stat:
+            path: "{{ pmm_backup_restart_marker }}"
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          register: pmm_backup_restart_pending
+
+        - name: "Wznow PMM po przerwanej kopii"
+          ansible.builtin.systemd:
+            name: isa-pmm-backup-recover.service
+            state: started
+          when: pmm_backup_restart_pending.stat.exists
 
     - name: "Skonfiguruj kopie PMM"
       when: pmm_backup_enabled | bool
@@ -351,13 +386,26 @@
               PMM_BACKUP_BUCKET={{ pmm_backup_bucket }}
               PMM_BACKUP_MC_IMAGE={{ pmm_backup_mc }}
 
-        - name: "Skrypt kopii"
+        - name: "Jednostka wznowienia PMM po przerwaniu kopii"
           ansible.builtin.copy:
-            src: ../roles/infra_services/files/isa-pmm-backup.sh
-            dest: /usr/local/sbin/isa-pmm-backup
+            dest: /etc/systemd/system/isa-pmm-backup-recover.service
             owner: root
             group: root
-            mode: "0755"
+            mode: "0644"
+            content: |
+              # Zarzadzane przez playbooks/platform_pmm_backup.yml.
+              [Unit]
+              Description=ISA: wznow PMM po przerwanej kopii
+              Requires=docker.service
+              After=docker.service
+              ConditionPathExists={{ pmm_backup_restart_marker }}
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/sbin/isa-pmm-backup --recover
+              TimeoutStartSec=45min
+              [Install]
+              WantedBy=docker.service
+          register: pmm_backup_recovery_unit
 
         - name: "Jednostka uslugi kopii"
           ansible.builtin.copy:
@@ -370,10 +418,12 @@
               [Unit]
               Description=ISA: kopia danych PMM do MinIO (zatrzymuje pmm-server na 1-2 min)
               Requires=docker.service
-              After=docker.service
+              After=docker.service isa-pmm-backup-recover.service
               [Service]
               Type=oneshot
               ExecStart=/usr/local/sbin/isa-pmm-backup
+              # Daj docker stop dokonczyc, zanim trap EXIT podejmie wznowienie.
+              KillMode=mixed
               TimeoutStartSec=45min
           register: pmm_backup_service
 
@@ -396,12 +446,27 @@
               WantedBy=timers.target
           register: pmm_backup_timer
 
+        # Na aktualizowanym hoscie stary timer moze wciaz wystartowac kopie.
+        # Recovery musi dzialac, zanim nowy skrypt zacznie zapisywac znacznik.
+        - name: "Wlacz jednostke wznowienia PMM"
+          ansible.builtin.systemd:
+            name: isa-pmm-backup-recover.service
+            enabled: true
+            daemon_reload: "{{ pmm_backup_recovery_unit.changed or pmm_backup_service.changed or pmm_backup_timer.changed }}"
+
+        - name: "Skrypt kopii"
+          ansible.builtin.copy:
+            src: ../roles/infra_services/files/isa-pmm-backup.sh
+            dest: /usr/local/sbin/isa-pmm-backup
+            owner: root
+            group: root
+            mode: "0755"
+
         - name: "Wlacz timer"
           ansible.builtin.systemd:
             name: isa-pmm-backup.timer
             state: started
             enabled: true
-            daemon_reload: "{{ pmm_backup_service.changed or pmm_backup_timer.changed }}"
 
       always:
         - name: "Usun poswiadczenie root MinIO i polityke"
@@ -410,3 +475,8 @@
             state: absent
           changed_when: false
           when: pmm_backup_ws.path is defined
+
+  handlers:
+    - name: Przeladuj systemd po usunieciu harmonogramu PMM
+      ansible.builtin.systemd:
+        daemon_reload: true

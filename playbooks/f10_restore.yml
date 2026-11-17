@@ -142,11 +142,9 @@
 
     - name: "Odtwórz i zweryfikuj backup za pomocą galera-backup runnera"
       ansible.builtin.command:
-        argv:
-          - /opt/galera-backup/galera-backup
-          - restore
-          - "{{ cluster.name }}"
-          - --confirm
+        argv: >-
+          {{ ['/opt/galera-backup/galera-backup', 'restore', cluster.name, '--confirm']
+             + (['--backup-name=' ~ restore_backup_name] if restore_backup_name is defined else []) }}
       # Restore z definicji mutuje datadir na hoście docelowym — to nie jest
       # zadanie "check-only", wiec zmienilismy stan zawsze, gdy doszlo do skutku.
       changed_when: true

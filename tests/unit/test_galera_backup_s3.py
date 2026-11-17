@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -6,7 +7,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "roles" / "galera_backup" / "files"))
@@ -104,6 +105,21 @@ class GaleraBackupS3Tests(unittest.TestCase):
             client=self.client,
         )
 
+    def _add_generation(self, name, created, *, format_version=1, payload=b"payload"):
+        digest = hashlib.sha256(payload).hexdigest()
+        self.client.objects[f"{name}/backup.tar.enc"] = payload
+        self.client.objects[f"{name}/backup.sha256"] = f"{digest}  backup.tar.enc\n".encode()
+        self.client.objects[f"{name}/metadata.json"] = json.dumps(
+            {
+                "format_version": format_version,
+                "cluster_name": self.backend.cluster_name,
+                "backup_name": name,
+                "created_unixtime": created,
+                "encrypted_sha256": digest,
+                "encrypted_size_bytes": len(payload),
+            }
+        ).encode()
+
     def test_missing_owner_marker_fails_closed(self):
         with self.assertRaises(pipeline.BackupError) as ctx:
             self.backend.preflight()
@@ -135,16 +151,7 @@ class GaleraBackupS3Tests(unittest.TestCase):
 
     def test_fetch_latest_accepts_v2_metadata(self):
         backup_name = "galera-claude-r10b-20260729-120000"
-        prefix = f"{backup_name}/"
-        self.client.objects[f"{prefix}backup.tar.enc"] = b"v2-payload"
-        self.client.objects[f"{prefix}backup.sha256"] = b"fixture\n"
-        self.client.objects[f"{prefix}metadata.json"] = json.dumps(
-            {
-                "format_version": 2,
-                "cluster_name": "claude-r10b",
-                "created_unixtime": 1785240000,
-            }
-        ).encode()
+        self._add_generation(backup_name, 1785240000, format_version=2, payload=b"v2-payload")
 
         with tempfile.TemporaryDirectory() as td:
             artifact = self.backend.fetch_latest(Path(td))
@@ -154,6 +161,60 @@ class GaleraBackupS3Tests(unittest.TestCase):
                 json.loads(artifact.metadata_path.read_text(encoding="utf-8"))["format_version"],
                 2,
             )
+
+    def test_fetch_named_generation_ignores_unreadable_newer_metadata(self):
+        older = "galera-claude-r10b-20260701-120000"
+        newer = "galera-claude-r10b-20260729-120000"
+        self._add_generation(older, 1000, payload=b"requested")
+        self._add_generation(newer, 1785240000)
+        self.client.objects[f"{newer}/metadata.json"] = b"{not-json"
+
+        with tempfile.TemporaryDirectory() as td, patch.object(
+            self.client, "list_objects", wraps=self.client.list_objects
+        ) as listing:
+            artifact = self.backend.fetch_latest(Path(td), backup_name=older)
+            self.assertEqual(artifact.backup_name, older)
+            self.assertEqual(artifact.payload_path.read_bytes(), b"requested")
+            listing.assert_called_once_with(self.backend.bucket, prefix=f"{older}/", recursive=True)
+            with self.assertRaisesRegex(pipeline.BackupError, "Unreadable metadata"):
+                self.backend.fetch_latest(Path(td))
+
+    def test_fetch_named_generation_never_falls_back(self):
+        chosen = "galera-claude-r10b-20260701-120000"
+        newest = "galera-claude-r10b-20260729-120000"
+        self._add_generation(newest, 1785240000)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(pipeline.BackupError, f"No complete backup '{chosen}'"):
+                self.backend.fetch_latest(Path(td), backup_name=chosen)
+            self._add_generation(chosen, 1000)
+            self.client.objects[f"{chosen}/backup.sha256/nested"] = self.client.objects.pop(
+                f"{chosen}/backup.sha256"
+            )
+            with self.assertRaisesRegex(pipeline.BackupError, f"No complete backup '{chosen}'"):
+                self.backend.fetch_latest(Path(td), backup_name=chosen)
+            self._add_generation(chosen, 1000)
+            for field, value in (("backup_name", newest), ("cluster_name", "foreign")):
+                with self.subTest(field=field):
+                    key = f"{chosen}/metadata.json"
+                    meta = json.loads(self.client.objects[key])
+                    self.client.objects[key] = json.dumps({**meta, field: value}).encode()
+                    with self.assertRaisesRegex(pipeline.BackupError, "metadata identity mismatch"):
+                        self.backend.fetch_latest(Path(td), backup_name=chosen)
+                    self.client.objects[key] = json.dumps(meta).encode()
+
+    def test_fetch_named_rejects_invalid_generation_before_listing(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(self.client, "list_objects") as listing:
+            for name in (
+                "../galera-claude-r10b-20260729-120000",
+                "galera-claude-r10b-other-20260729-120000",
+                "galera-claude-r10b-20260230-120000",
+                "galera-claude-r10b-20260729-120000\n",
+                "",
+            ):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(pipeline.BackupError, "Invalid backup name"):
+                        self.backend.fetch_latest(Path(td), backup_name=name)
+            listing.assert_not_called()
 
     def test_publication_order_and_verification(self):
         with tempfile.TemporaryDirectory() as td:
@@ -396,38 +457,104 @@ class GaleraBackupS3Tests(unittest.TestCase):
 
 
     def test_retention_prunes_only_own_expired_backups(self):
-        # Create expired backup metadata and payload
-        prefix_old = "galera-claude-r10b-20260701-120000/"
-        meta_old = {
-            "format_version": 1,
-            "cluster_name": "claude-r10b",
-            "backup_name": "galera-claude-r10b-20260701-120000",
-            "created_unixtime": 1000,
-        }
-        self.client.objects[f"{prefix_old}metadata.json"] = json.dumps(meta_old).encode()
-        self.client.objects[f"{prefix_old}backup.tar.enc"] = b"old-data"
-
-        # Create fresh backup metadata
-        prefix_new = "galera-claude-r10b-20260729-120000/"
-        meta_new = {
-            "format_version": 1,
-            "cluster_name": "claude-r10b",
-            "backup_name": "galera-claude-r10b-20260729-120000",
-            "created_unixtime": 1785240000,
-        }
-        self.client.objects[f"{prefix_new}metadata.json"] = json.dumps(meta_new).encode()
-        self.client.objects[f"{prefix_new}backup.tar.enc"] = b"new-data"
-
-        # Foreign prefix
-        self.client.objects["galera-other-cluster-20260701-120000/metadata.json"] = b"{}"
+        old = "galera-claude-r10b-20260701-120000"
+        new = "galera-claude-r10b-20260729-120000"
+        foreign = "galera-claude-r10b-other-20260701-120000"
+        self._add_generation(old, 1000)
+        self._add_generation(new, 1785240000)
+        self.client.objects[f"{foreign}/metadata.json"] = b"{}"
 
         now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
         deleted_count = self.backend.prune(now, retention_days=14)
 
         self.assertEqual(deleted_count, 1)
-        self.assertNotIn(f"{prefix_old}metadata.json", self.client.objects)
-        self.assertIn(f"{prefix_new}metadata.json", self.client.objects)
-        self.assertIn("galera-other-cluster-20260701-120000/metadata.json", self.client.objects)
+        self.assertNotIn(f"{old}/metadata.json", self.client.objects)
+        self.assertIn(f"{new}/metadata.json", self.client.objects)
+        self.assertIn(f"{foreign}/metadata.json", self.client.objects)
+
+    def test_retention_keeps_one_verified_generation_when_all_are_expired(self):
+        older = "galera-claude-r10b-20260601-120000"
+        newest = "galera-claude-r10b-20260701-120000"
+        self._add_generation(older, 1000)
+        self._add_generation(newest, 2000)
+        now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
+
+        with patch.object(self.client, "get_object", wraps=self.client.get_object) as read:
+            self.assertEqual(self.backend.prune(now, retention_days=14), 1)
+            payload_keys = [
+                call.args[1] for call in read.call_args_list if call.args[1].endswith("/backup.tar.enc")
+            ]
+            self.assertEqual(payload_keys, [f"{newest}/backup.tar.enc"])
+        self.assertFalse(any(key.startswith(f"{older}/") for key in self.client.objects))
+        self.assertEqual(len(self.client.objects), 3)
+        self.assertEqual(self.backend.prune(now, retention_days=14), 0)
+        for response in self.client.responses:
+            self.assertEqual((response.closed_count, response.released_count), (1, 1))
+
+    def test_retention_leaves_unverified_generations_when_no_survivor_can_be_proven(self):
+        expired = "galera-claude-r10b-20260701-120000"
+        fresh = "galera-claude-r10b-20260729-120000"
+        self._add_generation(expired, 1000)
+        self._add_generation(fresh, 1785240000)
+        # A same-size payload with wrong contents and a present, wrong sidecar
+        # must not count as survivors, regardless of metadata or listing size.
+        self.client.objects[f"{expired}/backup.tar.enc"] = b"corrupt"
+        self.client.objects[f"{fresh}/backup.sha256"] = b"0" * 64 + b"  backup.tar.enc\n"
+        before = self.client.objects.copy()
+
+        with self.assertRaisesRegex(pipeline.BackupError, "No verified backup survivor") as ctx:
+            self.backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+        self.assertIn(expired, ctx.exception.public_message)
+        self.assertIn(fresh, ctx.exception.public_message)
+        self.assertEqual(self.client.objects, before)
+
+    def test_retention_isolates_unreadable_metadata_and_delete_failure(self):
+        malformed = "galera-claude-r10b-20260601-120000"
+        unreadable = "galera-claude-r10b-20260602-120000"
+        denied = "galera-claude-r10b-20260603-120000"
+        expired = "galera-claude-r10b-20260604-120000"
+        fresh = "galera-claude-r10b-20260729-120000"
+        for name in (malformed, unreadable, denied, expired):
+            self._add_generation(name, 1000)
+        self._add_generation(fresh, 1785240000)
+        self.client.objects[f"{malformed}/metadata.json"] = b"{broken"
+        before = self.client.objects.copy()
+        get_object = self.client.get_object
+        remove_object = self.client.remove_object
+
+        def get(bucket, key):
+            if key == f"{unreadable}/metadata.json":
+                raise OSError("cannot read metadata")
+            return get_object(bucket, key)
+
+        def remove(bucket, key):
+            if key == f"{denied}/backup.sha256":
+                raise PermissionError("deletion denied")
+            return remove_object(bucket, key)
+
+        with patch.object(self.client, "get_object", side_effect=get), patch.object(
+            self.client, "remove_object", side_effect=remove
+        ), self.assertRaises(pipeline.BackupError) as ctx:
+            self.backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+        for message in (malformed, unreadable, denied, "cannot read metadata", "deletion denied", "deleting 1 generation"):
+            self.assertIn(message, ctx.exception.public_message)
+        self.assertEqual(self.client.objects, {key: body for key, body in before.items() if not key.startswith(f"{expired}/")})
+
+    def test_retention_does_not_delete_when_listing_fails_midstream(self):
+        name = "galera-claude-r10b-20260601-120000"
+        self._add_generation(name, 1000)
+        objects = self.client.list_objects(self.backend.bucket, prefix=f"{name}/")
+
+        def broken_listing(*args, **kwargs):
+            yield objects[0]
+            raise OSError("listing page unavailable")
+
+        with patch.object(self.client, "list_objects", side_effect=broken_listing), patch.object(
+            self.client, "remove_object"
+        ) as remove:
+            with self.assertRaisesRegex(pipeline.BackupError, "listing page unavailable"):
+                self.backend.prune(datetime.fromtimestamp(1785240000, tz=timezone.utc), retention_days=14)
+            remove.assert_not_called()
 
 
     def test_retention_prunes_expired_incomplete_prefix_but_spares_inflight(self):
@@ -457,15 +584,9 @@ class GaleraBackupS3Tests(unittest.TestCase):
         self.assertIn(f"{inflight}backup.tar.enc", self.client.objects)
 
     def test_retention_rejects_non_integer_metadata_timestamp(self):
-        prefix = "galera-claude-r10b-20260701-120000/"
-        self.client.objects[f"{prefix}metadata.json"] = json.dumps(
-            {
-                "format_version": 1,
-                "cluster_name": "claude-r10b",
-                "created_unixtime": "1000",
-            }
-        ).encode()
-        self.client.objects[f"{prefix}backup.tar.enc"] = b"old-data"
+        name = "galera-claude-r10b-20260701-120000"
+        prefix = f"{name}/"
+        self._add_generation(name, "1000")
 
         with self.assertRaises(pipeline.BackupError) as ctx:
             self.backend.prune(
@@ -480,15 +601,10 @@ class GaleraBackupS3Tests(unittest.TestCase):
         # Entry point destrukcji musi odmowic ZANIM skasuje cokolwiek:
         # retencja <= 0 (takze jako string) dalaby cutoff w przyszlosci
         # i wykasowala kazda kopie, wlacznie swiezo opublikowanej.
-        prefix_old = "galera-claude-r10b-20260701-120000/"
-        self.client.objects[f"{prefix_old}metadata.json"] = json.dumps(
-            {
-                "format_version": 1,
-                "cluster_name": "claude-r10b",
-                "created_unixtime": 1000,
-            }
-        ).encode()
-        self.client.objects[f"{prefix_old}backup.tar.enc"] = b"old-data"
+        old = "galera-claude-r10b-20260701-120000"
+        prefix_old = f"{old}/"
+        self._add_generation(old, 1000)
+        del self.client.objects[f"{old}/backup.sha256"]
 
         now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
         for invalid in (0, -1, "0", "-1"):
@@ -508,16 +624,7 @@ class GaleraBackupS3Tests(unittest.TestCase):
         self.assertNotIn(f"{prefix_old}metadata.json", self.client.objects)
 
     def test_fetch_latest_rejects_non_integer_metadata_timestamp(self):
-        prefix = "galera-claude-r10b-20260701-120000/"
-        self.client.objects[f"{prefix}metadata.json"] = json.dumps(
-            {
-                "format_version": 1,
-                "cluster_name": "claude-r10b",
-                "created_unixtime": "1000",
-            }
-        ).encode()
-        self.client.objects[f"{prefix}backup.tar.enc"] = b"old-data"
-        self.client.objects[f"{prefix}backup.sha256"] = b"sha256  backup.tar.enc\n"
+        self._add_generation("galera-claude-r10b-20260701-120000", "1000")
 
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(pipeline.BackupError) as ctx:

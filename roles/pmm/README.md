@@ -23,6 +23,9 @@ pmm-client, tryb agentless dla hostów bez agenta, konto monitorujące ProxySQL.
   GPG oraz odcisk palca klucza żyją w lockfile (`pmm_client.*`), bez
   `disable_gpg_check`; pilnuje sonda `verify-no-state-latest` (P1-A).
 - Weryfikacja: `make lab-monitoring-verify`, sonda PMM-native w post-build gate.
+- Oba przebiegi F11 uzgadniają to samo replikowane konto `pmm_monitor`:
+  TCP `127.0.0.1` dla lokalnych eksporterów i `network.monitoring_cidrs`
+  tylko wtedy, gdy serwer PMM monitoruje węzły Galery w trybie agentless.
 - Transport PMM→MariaDB idzie za deklaracją najemcy: przy `tls.mode=full`
   `tasks/agentless_register.yml` ustawia `mysqld_exporter` i agentowi QAN
   `tls=true`, `tls_skip_verify=false` i **zawartość** `ca_reference` w `tls_ca`

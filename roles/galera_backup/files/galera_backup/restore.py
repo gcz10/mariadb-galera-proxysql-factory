@@ -43,7 +43,7 @@ from .restore_helpers import (
 from .runner import CommandRunner, SecretRedactor
 from .secrets import redactable_secret_values, sensitive_secret_values
 from .state import EventManager, StateManager
-from .storage.artifacts import build_drill_marker
+from .storage.artifacts import build_drill_marker, validate_backup_name
 from .textutil import sanitize_cluster_name
 
 
@@ -52,6 +52,8 @@ def run_restore(
     secrets_path: Optional[Path] = None,
     cluster_name: str = "",
     confirm: bool = False,
+    *,
+    backup_name: Optional[str] = None,
 ) -> None:
     if not confirm:
         raise BackupError("E_RESTORE_CONFIRM", "Restore operation requires --confirm flag")
@@ -59,6 +61,8 @@ def run_restore(
     # The cluster name is untrusted input; there is no safe path to write state
     # before it validates, so a failure here stays unrecorded by design.
     cluster_name = sanitize_cluster_name(cluster_name)
+    if backup_name is not None:
+        validate_backup_name(backup_name, cluster_name)
 
     if config_path is None:
         config_path = Path("/opt/galera-backup/clusters") / cluster_name / "config.json"
@@ -70,9 +74,10 @@ def run_restore(
     except Exception as exc:
         # metric_cluster_label is unknown without the config, so no metric is
         # written here; the textfile-freeze alert covers this case.
-        _record_pre_lock_failure(
-            config_path.parent, cluster_name, "restore", exc, SecretRedactor([])
-        )
+        if backup_name is None:
+            _record_pre_lock_failure(
+                config_path.parent, cluster_name, "restore", exc, SecretRedactor([])
+            )
         raise
 
     # Validate local_role and hostname disjointness
@@ -88,14 +93,15 @@ def run_restore(
     try:
         secrets = load_secrets(secrets_path, backend_type=b_type, enforce_permissions=True)
     except Exception as exc:
-        _record_pre_lock_failure(
-            cfg.paths.cluster_dir,
-            cluster_name,
-            "restore",
-            exc,
-            SecretRedactor([]),
-            MetricsManager(cfg.paths.metric_file, cfg.metric_cluster_label, cluster_name, b_type),
-        )
+        if backup_name is None:
+            _record_pre_lock_failure(
+                cfg.paths.cluster_dir,
+                cluster_name,
+                "restore",
+                exc,
+                SecretRedactor([]),
+                MetricsManager(cfg.paths.metric_file, cfg.metric_cluster_label, cluster_name, b_type),
+            )
         raise
 
     redactor = SecretRedactor(redactable_secret_values(secrets))
@@ -117,7 +123,8 @@ def run_restore(
     try:
         lock_mgr.acquire()
     except BackupError as exc:
-        state_mgr.update_locked("restore", now_ts)
+        if backup_name is None:
+            state_mgr.update_locked("restore", now_ts)
         event_mgr.emit("locked", {"error_code": exc.code, "message": exc.public_message})
         raise
 
@@ -140,7 +147,8 @@ def run_restore(
     old_int = signal.signal(signal.SIGINT, _sig_handler)
     start_time = time.monotonic()
     try:
-        state_mgr.read()
+        if backup_name is None:
+            state_mgr.read()
         backend = get_storage_backend(cfg, secrets, runner)
         event_mgr.emit("restore.preflight", {"backend": b_type})
         backend.preflight()
@@ -148,8 +156,12 @@ def run_restore(
         cfg.paths.staging_root.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix=f"restore-{cluster_name}-", dir=str(cfg.paths.staging_root)))
         os.chmod(work_dir, 0o700)
-        event_mgr.emit("restore.fetch_latest", {})
-        art_set = backend.fetch_latest(work_dir)
+        if backup_name is None:
+            event_mgr.emit("restore.fetch_latest", {})
+            art_set = backend.fetch_latest(work_dir)
+        else:
+            event_mgr.emit("restore.fetch_selected", {"backup_name": backup_name})
+            art_set = backend.fetch_latest(work_dir, backup_name=backup_name)
 
         # 1. Check metadata
         meta = json.loads(art_set.metadata_path.read_text(encoding="utf-8"))
@@ -338,55 +350,46 @@ def run_restore(
         )
         completed_backend = backend
         backend = None
-        try:
-            completed_backend.write_drill_marker(marker_payload)
-        except BackupError as marker_exc:
-            event_mgr.emit(
-                "drill_marker.failure",
-                {"error_code": marker_exc.code, "message": marker_exc.public_message},
-            )
-        except Exception as marker_exc:
-            event_mgr.emit(
-                "drill_marker.failure",
-                {"error_code": "E_STORAGE", "message": str(marker_exc)},
-            )
+        if backup_name is None:
+            try:
+                completed_backend.write_drill_marker(marker_payload)
+            except BackupError as marker_exc:
+                event_mgr.emit(
+                    "drill_marker.failure",
+                    {"error_code": marker_exc.code, "message": marker_exc.public_message},
+                )
+            except Exception as marker_exc:
+                event_mgr.emit(
+                    "drill_marker.failure",
+                    {"error_code": "E_STORAGE", "message": str(marker_exc)},
+                )
         completed_work_dir = work_dir
         work_dir = None
         # Wspolny epilog backupu i restore: porazka close/usuniecia workdir
         # jest osobnym cleanup.failure, a nie porazka zweryfikowanego drillu.
         _finalize_success_cleanup(event_mgr, completed_backend, completed_work_dir, "E_INTEGRITY")
 
-        state_mgr.update_success(
-            "restore",
-            drill_unixtime,
-            artifact={
-                "backup_name": art_set.backup_name,
-                "databases_verified": database_count,
-                "tables_verified": table_count,
-                "rows_verified": total_rows,
-                # Ten sam snapshot co znacznik i metryka lokalna.
-                "duration_seconds": marker_payload["duration_seconds"],
-                "size_bytes": marker_payload["size_bytes"],
-            },
-        )
-        event_mgr.emit(
-            "state.restore_success",
-            {
-                "backup_name": art_set.backup_name,
-                "databases_verified": database_count,
-                "tables_verified": table_count,
-                "rows_verified": total_rows,
-                "duration_seconds": drill_duration_seconds,
-                "size_bytes": drill_size_bytes,
-            },
-        )
-        metrics_mgr.update(
-            last_success_unixtime=drill_unixtime,
-            last_run_success=1,
-            # Size of the encrypted artifact fetched from the backend, not datadir size.
-            last_size_bytes=drill_size_bytes,
-            last_duration_seconds=drill_duration_seconds,
-        )
+        measurement = {
+            "backup_name": art_set.backup_name,
+            "databases_verified": database_count,
+            "tables_verified": table_count,
+            "rows_verified": total_rows,
+            "duration_seconds": drill_duration_seconds,
+            "size_bytes": drill_size_bytes,
+        }
+        # Odtworzenie wskazanej generacji nie dowodzi, że najnowsza się odtwarza.
+        event_name = "restore.selected_success"
+        if backup_name is None:
+            state_mgr.update_success("restore", drill_unixtime, artifact=measurement)
+            event_name = "state.restore_success"
+        event_mgr.emit(event_name, measurement)
+        if backup_name is None:
+            metrics_mgr.update(
+                last_success_unixtime=drill_unixtime,
+                last_run_success=1,
+                last_size_bytes=drill_size_bytes,
+                last_duration_seconds=drill_duration_seconds,
+            )
         print(
             f"galera-backup restore for {cluster_name} completed successfully "
             f"({art_set.backup_name}, {database_count} databases, "
@@ -414,6 +417,15 @@ def run_restore(
         else:
             err_code = "E_INTEGRITY"
             err_msg = str(failure)
+
+        if backup_name is not None:
+            event_mgr.emit(
+                "restore.selected_failure",
+                {"backup_name": backup_name, "error_code": err_code, "error_message": redactor.redact(err_msg)},
+            )
+            if failure is exc:
+                raise
+            raise failure
 
         if err_code == "E_STATE":
             event_mgr.emit(
