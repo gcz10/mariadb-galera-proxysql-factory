@@ -62,14 +62,14 @@ proxysql:
   source: "https://github.com/sysown/proxysql/releases/tag/v3.0.13"
 
 pmm:
-  version: "3.9.1"
-  released: "2026-08-19"
-  image: "percona/pmm-server:3.9.1"
-  image_digest: "sha256:003f9c25f84256e53dccbd71975e3aaf98ca06e891bda86a35c262ef21ca58c1"
+  version: "3.11.0"
+  released: "2026-11-26"
+  image: "percona/pmm-server:3.11.0"
+  image_digest: "sha256:4c8b09c781b91b0994f324be1602e41f406196f5ca2e9ae11d826a9a6fb74970"
   deployment: "docker-volume"
   rpm_for_rocky_9: false
   support_eol: "not-published-per-point-release"
-  source: "https://github.com/percona/pmm/releases/tag/v3.9.1"
+  source: "https://github.com/percona/pmm/releases/tag/v3.11.0"
 
 docker:
   engine_version: "3:29.8.0-1.el9"
@@ -118,9 +118,9 @@ repositories:
     integrity_control: "sha256-pinned-rpm"
 
 pmm_client:
-  version: "3.9.1"
+  version: "3.11.0"
   rpm_release: "1.el9"
-  package: "pmm-client-3.9.1-1.el9"
+  package: "pmm-client-3.11.0-1.el9"
   repo_component: "pmm3-client"
   release_rpm_version: "1.0-34"
   release_rpm: "https://repo.percona.com/yum/percona-release-1.0-34.noarch.rpm"

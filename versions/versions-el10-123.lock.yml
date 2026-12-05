@@ -75,13 +75,13 @@ proxysql:
 
 pmm:
   # Kontener — niezalezny od OS hosta; identyczny z lockfile EL9.
-  version: "3.9.1"
-  released: "2026-08-19"
-  image: "percona/pmm-server:3.9.1"
-  image_digest: "sha256:003f9c25f84256e53dccbd71975e3aaf98ca06e891bda86a35c262ef21ca58c1"
+  version: "3.11.0"
+  released: "2026-11-26"
+  image: "percona/pmm-server:3.11.0"
+  image_digest: "sha256:4c8b09c781b91b0994f324be1602e41f406196f5ca2e9ae11d826a9a6fb74970"
   deployment: "docker-volume"
   support_eol: "not-published-per-point-release"
-  source: "https://github.com/percona/pmm/releases/tag/v3.9.1"
+  source: "https://github.com/percona/pmm/releases/tag/v3.11.0"
 
 docker:
   # Zweryfikowane w repodata download.docker.com/linux/centos/10/x86_64/stable:
@@ -137,12 +137,12 @@ repositories:
 # mariadb-server.te pod checkpolicy 3.10) — bramka R3 planu dual-platform.
 
 pmm_client:
-  # Serwer musi byc najpierw >= klienta; oba komponenty sa na 3.9.1.
+  # Serwer musi być w wersji nie starszej niż klient.
   # Tryb MUSI zostac jawnie 'push': 'auto' wybiera tu 'pull', ktory wymaga
   # przychodzacych portow 42000-51999 blokowanych przez minimalny firewalld.
-  version: "3.9.1"
+  version: "3.11.0"
   rpm_release: "1.el10"
-  package: "pmm-client-3.9.1-1.el10"
+  package: "pmm-client-3.11.0-1.el10"
   repo_component: "pmm3-client"
   release_rpm_version: "1.0-34"
   release_rpm: "https://repo.percona.com/yum/percona-release-1.0-34.noarch.rpm"
