@@ -157,3 +157,5 @@
 # jest publikowana w tym samym przebiegu.
 - name: "F10 — opublikuj swiezosc drillu (ISC-49) zaraz po jego sukcesie"
   ansible.builtin.import_playbook: f11_freshness.yml
+  # A named restore leaves the drill state untouched, so there is nothing to publish.
+  when: restore_backup_name is not defined

@@ -268,9 +268,18 @@ class TestPmmBackupRestart(unittest.TestCase):
                     sys.exit(33)
                 if os.environ.get("START_RESULT") != "not-running":
                     state.write_text("running")
+            elif args == ["rm", "-f", "isa-pmm-backup-archive"]:
+                running = root / "archive-running"
+                if running.exists():
+                    running.unlink()
+                    record("cancel-archive")
             elif args[0] == "run" and "--entrypoint" in args:
                 assert state.read_text() == "exited"
                 record("archive")
+                if os.environ.get("PAUSE_ARCHIVE"):
+                    root.joinpath("archive-running").touch()
+                    root.joinpath("archive-entered").touch()
+                    time.sleep(10)
                 sys.exit(27)
             else:
                 raise AssertionError((tool, args))
@@ -356,6 +365,24 @@ class TestPmmBackupRestart(unittest.TestCase):
         self.assertEqual(self.state.read_text(), "exited")
         self.assertFalse(self.marker.exists())
 
+    def test_killed_archive_is_cancelled_before_post_stop_recovery_restarts_pmm(self):
+        # systemd's final SIGKILL reaches the whole unit; the archive container keeps running.
+        with subprocess.Popen(
+            ["/bin/bash", str(self.script)], env={**self.env, "PAUSE_ARCHIVE": "1"},
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        ) as backup:
+            self.wait_for("archive-entered", backup)
+            os.killpg(backup.pid, signal.SIGKILL)
+            backup.wait(timeout=10)
+        self.assertTrue(self.marker.exists())
+
+        result = self.run_backup("--recover")  # ExecStopPost
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state.read_text(), "running")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.events_seen(),
+                         ["sync:pending", "stop", "archive", "cancel-archive", "start", "sync:clear"])
+
     def test_recovery_rechecks_marker_after_waiting_for_live_backup_lock(self):
         self.marker.touch()
         with self.lock.open("a") as lock:
@@ -389,6 +416,7 @@ class TestPmmBackupUnitWiring(unittest.TestCase):
         self.assertIn("Persistent=false", TASKS["Timer kopii"]["ansible.builtin.copy"]["content"].splitlines())
         service = TASKS["Jednostka uslugi kopii"]["ansible.builtin.copy"]["content"]
         self.assertIn("KillMode=mixed", service.splitlines())
+        self.assertIn("ExecStopPost=/usr/local/sbin/isa-pmm-backup --recover", service.splitlines())
 
     def test_disable_stops_timer_then_service_but_preserves_recovery(self):
         steps = PLAY["tasks"][0]["block"]

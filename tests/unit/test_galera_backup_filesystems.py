@@ -143,6 +143,57 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
                 2,
             )
 
+    def test_fetch_latest_ranks_before_validating_payload_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mount_path = root / "mount"
+            mount_path.mkdir()
+            backend = pipeline.FilesystemBackend(
+                mount_point=mount_path,
+                expected_fstype="nfs4",
+                cluster_name="claude-r10b",
+            )
+            cluster_dir = mount_path / "claude-r10b"
+            older = "galera-claude-r10b-20260701-120000"
+            newer = "galera-claude-r10b-20260729-120000"
+
+            def drop_payload_size(name):
+                metadata = cluster_dir / name / "metadata.json"
+                meta = json.loads(metadata.read_text(encoding="utf-8"))
+                del meta["encrypted_size_bytes"]
+                metadata.write_text(json.dumps(meta), encoding="utf-8")
+
+            with patch.object(backend, "_get_mount_info", return_value=self.make_fake_findmnt_info(str(mount_path))):
+                backend.preflight()
+                self._add_generation(cluster_dir, older, 1000)
+                self._add_generation(cluster_dir, newer, 1785240000, payload=b"newest")
+                drop_payload_size(older)
+                self.assertEqual(backend.fetch_latest(root / "first").backup_name, newer)
+
+                # A defective newest generation fails closed instead of restoring an older one.
+                drop_payload_size(newer)
+                with self.assertRaises(pipeline.BackupError) as ctx:
+                    backend.fetch_latest(root / "second")
+            self.assertEqual(ctx.exception.code, "E_STORAGE")
+
+    def test_preflight_rejects_symlinked_cluster_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            mount_path = Path(td) / "mount"
+            elsewhere = mount_path / "elsewhere"
+            elsewhere.mkdir(parents=True)
+            (mount_path / "claude-r10b").symlink_to(elsewhere)
+            backend = pipeline.FilesystemBackend(
+                mount_point=mount_path,
+                expected_fstype="nfs4",
+                cluster_name="claude-r10b",
+            )
+
+            with patch.object(backend, "_get_mount_info", return_value=self.make_fake_findmnt_info(str(mount_path))):
+                with self.assertRaises(pipeline.BackupError) as ctx:
+                    backend.preflight()
+            self.assertEqual(ctx.exception.code, "E_STORAGE")
+            self.assertFalse((elsewhere / "galera-backup-owner.json").exists())
+
     def test_fetch_named_generation_ignores_unreadable_newer_metadata(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

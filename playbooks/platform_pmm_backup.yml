@@ -425,6 +425,9 @@
               # Daj docker stop dokonczyc, zanim trap EXIT podejmie wznowienie.
               KillMode=mixed
               TimeoutStartSec=45min
+              # Po przekroczeniu czasu SIGKILL nie daje trapowi szansy; systemd
+              # uruchamia ExecStopPost po kazdym zatrzymaniu, takze po zabiciu.
+              ExecStopPost=/usr/local/sbin/isa-pmm-backup --recover
           register: pmm_backup_service
 
         - name: "Timer kopii"

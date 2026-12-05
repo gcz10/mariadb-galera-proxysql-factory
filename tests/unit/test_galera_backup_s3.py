@@ -540,6 +540,47 @@ class GaleraBackupS3Tests(unittest.TestCase):
             self.assertIn(message, ctx.exception.public_message)
         self.assertEqual(self.client.objects, {key: body for key, body in before.items() if not key.startswith(f"{expired}/")})
 
+    def test_fetch_latest_ranks_before_validating_payload_metadata(self):
+        older = "galera-claude-r10b-20260701-120000"
+        newer = "galera-claude-r10b-20260729-120000"
+        self._add_generation(older, 1000)
+        self._add_generation(newer, 1785240000, payload=b"newest")
+
+        def drop_payload_size(name):
+            meta = json.loads(self.client.objects[f"{name}/metadata.json"])
+            del meta["encrypted_size_bytes"]
+            self.client.objects[f"{name}/metadata.json"] = json.dumps(meta).encode()
+
+        drop_payload_size(older)
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(self.backend.fetch_latest(Path(td)).backup_name, newer)
+
+        # A defective newest generation fails closed instead of restoring an older one.
+        drop_payload_size(newer)
+        with tempfile.TemporaryDirectory() as td, self.assertRaises(pipeline.BackupError) as ctx:
+            self.backend.fetch_latest(Path(td))
+        self.assertEqual(ctx.exception.code, "E_STORAGE")
+
+    def test_retention_retries_partial_deletion_from_metadata_expiry(self):
+        expired = "galera-claude-r10b-20260601-120000"
+        self._add_generation(expired, 1000)
+        self._add_generation("galera-claude-r10b-20260729-120000", 1785240000)
+        now = datetime.fromtimestamp(1785240000, tz=timezone.utc)
+        remove_object = self.client.remove_object
+
+        def deny_payload(bucket, key):
+            if key == f"{expired}/backup.tar.enc":
+                raise PermissionError("payload deletion denied")
+            return remove_object(bucket, key)
+
+        with patch.object(self.client, "remove_object", side_effect=deny_payload), self.assertRaises(pipeline.BackupError):
+            self.backend.prune(now, retention_days=14)
+        self.assertNotIn(f"{expired}/backup.sha256", self.client.objects)
+        self.assertIn(f"{expired}/metadata.json", self.client.objects)
+
+        self.assertEqual(self.backend.prune(now, retention_days=14), 1)
+        self.assertFalse(any(key.startswith(f"{expired}/") for key in self.client.objects))
+
     def test_retention_does_not_delete_when_listing_fails_midstream(self):
         name = "galera-claude-r10b-20260601-120000"
         self._add_generation(name, 1000)

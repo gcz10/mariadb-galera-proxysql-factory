@@ -115,6 +115,10 @@ class FilesystemBackend:
 
         cluster_dir = self.mount_point / self.cluster_name
         cluster_dir.mkdir(parents=True, exist_ok=True)
+        # Restore and retention never follow a symlinked cluster directory, so
+        # publishing through one would create backups that neither can see.
+        if not self._is_directory(cluster_dir):
+            raise BackupError("E_STORAGE", f"Cluster directory '{cluster_dir}' must not be a symlink")
 
         owner_file = cluster_dir / "galera-backup-owner.json"
         owner_content = json.dumps(
@@ -281,7 +285,6 @@ class FilesystemBackend:
             metadata = child / "metadata.json"
             meta = self._backup_metadata(metadata)
             created = backup_metadata_unixtime(meta, child.name, self.cluster_name, str(metadata))
-            payload_expectations(meta, str(metadata))
             candidates.append((created, child))
 
         if not candidates:

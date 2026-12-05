@@ -27,9 +27,16 @@ RESTART_PENDING="$CONFIG_DIR/restart-pending"
 STAGING=/var/lib/isa-pmm-backup
 TEXTFILE_DIR=/usr/local/percona/pmm/collectors/textfile-collector/low-resolution
 METRICS="$TEXTFILE_DIR/isa_pmm_backup.prom"
+ARCHIVE_CONTAINER=isa-pmm-backup-archive
 
 pmm_status() {
   docker inspect pmm-server --format '{{.State.Status}}'
+}
+
+# Kontener archiwum zyje dalej, gdy systemd zabije ten skrypt po przekroczeniu
+# czasu. Przerywamy go przed wznowieniem PMM, zeby nie czytal wolumenu pracujacego serwera.
+cancel_archive() {
+  docker rm -f "$ARCHIVE_CONTAINER" >/dev/null 2>&1 || true
 }
 
 recover_pmm() {
@@ -48,6 +55,7 @@ exec 9>/run/lock/isa-pmm-backup.lock
 case "${1:-}" in
   --recover)
     flock 9
+    cancel_archive
     recover_pmm
     exit 0
     ;;
@@ -131,10 +139,12 @@ case "$pmm_state" in
 esac
 
 install -d -m 0700 "$STAGING"
-docker run --rm --user 0 --network none \
+# Zatrzymany PMM nie przechodzi bramki zdrowia, wiec jedynym dowodem uzytecznej
+# kopii jest zawartosc wolumenu (te same katalogi sprawdza aktualizacja PMM).
+docker run --rm --name "$ARCHIVE_CONTAINER" --user 0 --network none \
   -v "$PMM_DATA_VOLUME:/from:ro" -v "$STAGING:/to:z" \
   --entrypoint /bin/sh "$pmm_image" -ceu \
-  "tar -C /from -czf /to/$name . && cd /to && sha256sum $name > $name.sha256 && chmod 0600 /to/$name /to/$name.sha256"
+  "test -d /from/grafana && test -d /from/victoriametrics || { echo 'isa-pmm-backup: wolumen PMM bez grafana/victoriametrics' >&2; exit 1; }; tar -C /from -czf /to/$name . && cd /to && sha256sum $name > $name.sha256 && chmod 0600 /to/$name /to/$name.sha256"
 
 if [ "$stopped_at" -ne 0 ]; then
   recover_pmm

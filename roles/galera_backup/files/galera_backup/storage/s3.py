@@ -364,7 +364,6 @@ class S3Backend:
             key = f"{name}/metadata.json"
             meta = self._backup_metadata(key)
             created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
-            payload_expectations(meta, key)
             candidates.append((created, name))
 
         if not candidates:
@@ -453,12 +452,14 @@ class S3Backend:
             failures,
         )
         deleted_count = 0
+        # A generation stops being restorable once its checksum is gone, while
+        # metadata.json keeps the original expiry time for a retry after a
+        # partial deletion. S3 cannot delete a prefix atomically, so stop at the
+        # first failure; independent generations can still expire.
+        deletion_order = {"backup.sha256": 0, "backup.tar.enc": 1, "metadata.json": 2}
         for name in expired_incomplete + expired:
             try:
-                # S3 cannot delete a generation atomically. Stop at its first
-                # failure and delete the payload last so earlier failures leave
-                # the payload intact. Independent generations can still expire.
-                for filename in sorted(generations[name], key=lambda filename: filename == "backup.tar.enc"):
+                for filename in sorted(generations[name], key=lambda filename: deletion_order.get(filename, -1)):
                     self.client.remove_object(self.bucket, f"{name}/{filename}")
             except Exception as exc:
                 failures.append(f"{name}: failed to delete '{filename}': {exc}")
