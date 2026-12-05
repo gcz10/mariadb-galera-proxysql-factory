@@ -156,6 +156,9 @@ run_step() {
 			"$make_bin" cluster-monitoring-refresh
 			;;
 		alerts)
+			# Regula sciezki aplikacyjnej alarmuje bez probek, wiec zadeklarowana
+			# sonda musi publikowac wyniki, zanim regula powstanie.
+			"$make_bin" cluster-app-sql-probe
 			"$make_bin" cluster-alerts
 			;;
 	esac

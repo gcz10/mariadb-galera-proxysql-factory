@@ -99,8 +99,8 @@ f15_cluster_rules:
     title: "Application SQL path unavailable or unobserved"
     expr: >-
       clamp_max(
-        ((min(isa_app_sql_probe_success{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0)) != bool 1)
-        + ((time() - (min(isa_app_sql_probe_last_attempt_unixtime{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0))) > bool 180),
+        ((min(isa_app_sql_probe_success{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_cluster="{{ cluster_label }}",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0)) != bool 1)
+        + ((time() - (min(isa_app_sql_probe_last_attempt_unixtime{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_cluster="{{ cluster_label }}",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0))) > bool 180),
         1)
     summary: >-
       Brak udanego, świeżego zapytania SQL przez endpoint aplikacyjny klastra {{ cluster_label }}.

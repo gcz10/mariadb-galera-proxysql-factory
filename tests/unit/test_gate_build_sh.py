@@ -23,6 +23,7 @@ LAB_FULL_PLAN = [
     "cluster-backup",
     "cluster-restore-drill CONFIRM=yes",
     "cluster-monitoring-refresh",
+    "cluster-app-sql-probe",
     "cluster-alerts",
 ]
 PRODUCTION_FULL_PLAN = [
@@ -30,6 +31,7 @@ PRODUCTION_FULL_PLAN = [
     "cluster-backup-configure",
     "cluster-backup",
     "cluster-monitoring-refresh",
+    "cluster-app-sql-probe",
     "cluster-alerts",
 ]
 
@@ -183,7 +185,7 @@ class GateBuildLabLikeStepsTest(GateBuildCase):
     def test_build_skip_backup_excludes_all_backup_targets(self):
         proc, invoked = self.run_steps("staging", "backup")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(invoked, ["lab-seed-smoke", "cluster-app-host", "cluster-alerts"])
+        self.assertEqual(invoked, ["lab-seed-smoke", "cluster-app-host", "cluster-app-sql-probe", "cluster-alerts"])
 
     def test_build_skip_all_skips_everything(self):
         proc, invoked = self.run_steps("laboratory", "seed app-host backup alerts")

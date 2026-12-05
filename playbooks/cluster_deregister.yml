@@ -132,6 +132,35 @@
       ansible.builtin.meta: end_play
       when: pmm_admin_password | length == 0 or pmm_api_url | length == 0
 
+    - name: "Pobierz uslugi PMM Inventory"
+      ansible.builtin.uri:
+        url: "{{ pmm_api_url }}/v1/inventory/services"
+        method: GET
+        url_username: admin
+        url_password: "{{ pmm_admin_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ pmm_validate_certs }}"
+        status_code: 200
+      register: pmm_dereg_services
+      no_log: true
+
+    # Sonde SQL usuwa wylacznie import F11, bo tylko deklaracja wskazuje host
+    # zrodlowy. Bez niej ponizsze sprzatanie skasowaloby rejestracje, a jednostka
+    # z haslem najemcy zostalaby na wspolnym hoscie aplikacyjnym.
+    - name: "Odmow, gdy sonda SQL klastra istnieje bez deklaracji"
+      ansible.builtin.assert:
+        that:
+          - >-
+            pmm_dereg_services.json.external | default([])
+            | selectattr('service_name', 'equalto', cluster_label ~ '-app-sql-probe')
+            | list | length == 0
+        fail_msg: >-
+          PMM ma sonde {{ cluster_label }}-app-sql-probe, a cluster.yml nie deklaruje juz
+          monitoring.app_sql_probe. Przywroc deklaracje i uruchom
+          make cluster-app-sql-probe ANSIBLE_OPTS="-e app_sql_probe_state=absent".
+        quiet: true
+      when: monitoring.app_sql_probe is not defined
+
     # ==========================================================================
     # KROK 1: Usun reguly alertow Grafana (musza zniknac PRZED folderem)
     # ==========================================================================
@@ -274,17 +303,6 @@
     # ==========================================================================
     # KROK 5: Usun uslugi z PMM Inventory (kaskadowo usuwa eksportery i QAN)
     # ==========================================================================
-    - name: "Pobierz uslugi PMM Inventory"
-      ansible.builtin.uri:
-        url: "{{ pmm_api_url }}/v1/inventory/services"
-        method: GET
-        url_username: admin
-        url_password: "{{ pmm_admin_password }}"
-        force_basic_auth: true
-        validate_certs: "{{ pmm_validate_certs }}"
-        status_code: 200
-      register: pmm_dereg_services
-      no_log: true
 
     # Ten sam defekt prefiksu co przy regulach: `^tenant-` lapie `tenant-2-g1-mysql`,
     # wiec najemca `tenant` wyrejestrowywal uslugi sasiada z tego samego PMM.

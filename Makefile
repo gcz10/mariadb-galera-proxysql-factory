@@ -70,6 +70,9 @@ platform_guard = @case "$(origin PLATFORM)" in file|default|undefined) echo "ERR
 # playbooki.
 monitoring_enabled = $(shell python3 -c "import yaml,sys; c=yaml.safe_load(open('clusters/$(CLUSTER)/cluster.yml')) or {}; print(str((c.get('monitoring') or {}).get('enabled', True)).lower())" 2>/dev/null || echo true)
 monitoring_skip_note = echo "SKIP: monitoring.enabled=false w clusters/$(CLUSTER)/cluster.yml — pomijam rejestracje w PMM"
+# Sonda SQL jest opt-in. Nieczytelna deklaracja nie moze zostac uznana za
+# "brak sondy": regula alertowa i tak powstanie i alarmowalaby bez probek.
+app_sql_probe_declared = $(shell python3 -c "import yaml; c=yaml.safe_load(open('clusters/$(CLUSTER)/cluster.yml')) or {}; print(str('app_sql_probe' in (c.get('monitoring') or {})).lower())" 2>/dev/null || echo unknown)
 
 # Backup jest DEKLARACJA klastra — dokladnie tak samo jak monitoring wyzej.
 # Honorowaly go SONDY (`SKIP: backup wylaczony w cluster.yml`), a RECEPTY nie:
@@ -647,7 +650,12 @@ cluster-app-host:  ## Przygotuj host aplikacyjny (klient + CA klastra) dla grupy
 
 cluster-app-sql-probe:  ## Wdróż lub usuń sondę SQL per klaster (monitoring.app_sql_probe)
 	$(cluster_guard)
-	@: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"
+	@case "$(app_sql_probe_declared)" in \
+	  false) echo "SKIP: brak monitoring.app_sql_probe w clusters/$(CLUSTER)/cluster.yml"; exit 0 ;; \
+	  true) ;; \
+	  *) echo "ERROR: nie moge odczytac monitoring.app_sql_probe z clusters/$(CLUSTER)/cluster.yml" >&2; exit 1 ;; \
+	esac; \
+	: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"; \
 	ansible-playbook playbooks/f11_app_sql_probe.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS)
 
 # Pełny kontrakt aplikacyjny z hosta app: zapis i odczyt po ścieżce TLS.

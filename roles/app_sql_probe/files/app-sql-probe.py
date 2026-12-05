@@ -140,7 +140,11 @@ def main():
     credentials_dir = Path(os.environ["CREDENTIALS_DIRECTORY"])
     config["wsrep_nodes_bytes"] = {node.encode() for node in config["wsrep_nodes"]}
     # Prometheus label strings use the same escaping for these inventory names.
-    labels = "{probe_host=" + json.dumps(config["probe_host"]) + "}"
+    # The probe names its own tenant: PMM's target labels describe where it
+    # scraped, so a port swapped between tenants would otherwise lend one
+    # tenant's result to another.
+    labels = ("{probe_host=" + json.dumps(config["probe_host"])
+              + ",probe_cluster=" + json.dumps(config["cluster"]) + "}")
     address = ipaddress.ip_address(config["metrics_address"])
     networks = [ipaddress.ip_network(cidr, strict=False) for cidr in config["monitoring_cidrs"]]
     if address.is_unspecified or address.is_multicast or not networks:

@@ -87,6 +87,7 @@ def load_definitions(root):
                 "base": int(proxysql.get("hostgroup_base", DEFAULT_BASE)),
                 "app_user": proxysql.get("app_user", DEFAULT_APP_USER),
                 "tls_mode": (cfg.get("tls") or {}).get("mode", "disabled"),
+                "app_sql_probe": (cfg.get("monitoring") or {}).get("app_sql_probe") or {},
             }
         )
 
@@ -338,6 +339,27 @@ def check_tenant_disjointness(clusters, root, violations):
     return by_endpoint
 
 
+def check_app_sql_probe_ports(clusters, violations):
+    """Port metryk sondy SQL na danym hoscie nalezy do jednego najemcy.
+
+    PMM nadaje etykiety najemcy temu, co zeskrobie pod zarejestrowanym portem.
+    Dwa klastry z tym samym host:port to jeden eksporter i jeden wynik dla obu.
+    """
+    owners = {}
+    for cluster in clusters:
+        probe = cluster["app_sql_probe"]
+        if cluster["name"] in TEMPLATE_TENANTS or not probe:
+            continue
+        key = (probe.get("host"), probe.get("metrics_port"))
+        owner = owners.setdefault(key, cluster["name"])
+        if owner != cluster["name"]:
+            violations.append(
+                f"{cluster['path']}: monitoring.app_sql_probe {key[0]}:{key[1]} "
+                f"zajmuje juz sonda klastra {owner} — PMM obu najemcow czytalby "
+                f"ten sam eksporter"
+            )
+
+
 def check(root):
     """Pelny przebieg sondy; zwraca (violations, najemcy per endpoint)."""
     clusters, platforms, errors = load_definitions(root)
@@ -345,6 +367,7 @@ def check(root):
     check_platform_ownership(clusters, platforms, violations)
     check_shared_inventory_copies(clusters, platforms, root, violations)
     by_endpoint = check_tenant_disjointness(clusters, root, violations)
+    check_app_sql_probe_ports(clusters, violations)
     return violations, by_endpoint
 
 
@@ -414,6 +437,30 @@ def self_test(root):
                 inv.write_text(text.replace(addr, "203.0.113.9", 1), encoding="utf-8")
                 return True
         return False
+
+    def inject_shared_probe_port(work):
+        """Daje drugiemu najemcy host:port sondy SQL pierwszego (tylko kopia w tmp)."""
+        definitions = [
+            (path, yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+            for path in sorted((work / "clusters").glob("*/cluster.yml"))
+            if path.parent.name not in TEMPLATE_TENANTS
+        ]
+        source = next(
+            (cfg["monitoring"]["app_sql_probe"] for _, cfg in definitions
+             if (cfg.get("monitoring") or {}).get("app_sql_probe")),
+            None,
+        )
+        target = next(
+            ((path, cfg) for path, cfg in definitions
+             if (cfg.get("monitoring") or {}).get("app_sql_probe") != source),
+            None,
+        )
+        if source is None or target is None:
+            return False
+        path, cfg = target
+        (cfg.get("monitoring") or cfg.setdefault("monitoring", {}))["app_sql_probe"] = dict(source)
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        return True
 
     results = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -485,6 +532,16 @@ def self_test(root):
             (
                 "dryf kopii infra u zarzadzajacej platformy zapala FAIL",
                 injected and any("kopia grupy" in v for v in violations),
+            )
+        )
+        fresh_clusters(work)
+
+        injected = inject_shared_probe_port(work)
+        violations, _ = check(work)
+        results.append(
+            (
+                "wspolny host:port sondy SQL dwoch najemcow zapala FAIL",
+                injected and any("app_sql_probe" in v for v in violations),
             )
         )
         fresh_clusters(work)

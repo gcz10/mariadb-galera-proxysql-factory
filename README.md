@@ -61,6 +61,44 @@ Kod i odmowy można sprawdzić lokalnie bez zmiany floty. Wdrożenie wymaga
 rzeczywistych hostów, PKI, usług i sekretów; doręczenie alertów i produkcyjne
 RTO/RPO pozostają osobnymi pomiarami, nie obietnicą na podstawie testów.
 
+## Sonda SQL ścieżki aplikacyjnej
+
+**Dostępność dla aplikacji** mierzy osobna sonda SQL dla każdego klastra,
+także wtedy, gdy kilka klastrów korzysta z tego samego VIP-a. Wynik należy
+do monitoringu, nie do diagramu: sprawna replikacja Galery nie dowodzi, że
+aplikacja może połączyć się przez swój endpoint.
+
+Aby włączyć pomiar, dodaj `monitoring.app_sql_probe.host` (host z grupy `app`
+lub `synthetic`) i `monitoring.app_sql_probe.metrics_port` (port unikalny
+na tym hoście). Sonda potrzebuje klienta MariaDB i działa z tej samej strony
+sieci co aplikacja. Dla hosta `app` zarządzanego przez fabrykę właściciel
+platformy wpisuje port na listę `network.app_sql_probe_ports` pod nazwą
+hosta i stosuje `make platform-firewall PLATFORM=<nazwa>`. Otwiera to port
+tylko dla `network.monitoring_cidrs` platformy. Dla hosta z własną zaporą
+skonfiguruj równoważną regułę; sama sonda też ogranicza odczyt do
+`network.monitoring_cidrs` z deklaracji klastra.
+
+Przekaż hasła `APP_DB_PASSWORD` (właściwego najemcy) i `PMM_ADMIN_PASSWORD`
+przez środowisko, nie w pliku klastra. `make cluster-build` wdraża
+zadeklarowaną sondę przed regułami alertowymi. Na istniejącym klastrze:
+
+```bash
+make cluster-app-sql-probe CLUSTER=<nazwa>
+make cluster-alerts CLUSTER=<nazwa>
+```
+
+W PMM Explore szukaj `isa_app_sql_probe_success{cluster="<etykieta PMM>"}`.
+`1` oznacza poprawny TLS i odpowiedź backendu właściwego klastra; `0` oznacza
+nieudaną próbę. Alert obejmuje też brak wyniku i próbkę starszą niż 3 minuty.
+Sonda sama podaje najemcę w etykiecie `probe_cluster`, a alert wymaga jej
+zgodności z klastrem: port przypisany cudzej sondzie daje alarm, nie cudzy
+wynik. `probe-proxysql-tenancy.py` odrzuca dwie deklaracje z tym samym
+hostem i portem.
+Przed zmianą hosta lub wyłączeniem użyj starej deklaracji i uruchom
+`make cluster-app-sql-probe CLUSTER=<nazwa> ANSIBLE_OPTS="-e app_sql_probe_state=absent"`.
+Po usunięciu deklaracji sondy uruchom ponownie `make cluster-alerts`.
+Usuń też przydział portu z platformy i zastosuj jej zaporę.
+
 ## Zależności deweloperskie
 
 Testy jednostkowe, walidatory, `pyflakes` i `ansible-lint` potrzebują pakietów
