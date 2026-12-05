@@ -47,19 +47,19 @@ mariadb:
   galera_provider_source: "https://github.com/codership/galera/releases/tag/release_26.4.27"
 
 proxysql:
-  version: "3.0.11"
+  version: "3.0.13"
   series: "3.0"
   tier: "Stable"
-  released: "2026-08-27"
+  released: "2026-11-28"
   rpm_release: "1"
   repo_gpgkey: "https://repo.proxysql.com/ProxySQL/proxysql-3.0.x/repo_pub_key.gpg"
   rpm_sha256:
-    x86_64: "41f0d7aebd93cf6a4ba9681074202b8b1495adec4e810beb5480d8ee3a689fff"  # proxysql-3.0.11-1-centos9.x86_64.rpm, 42484661B
+    x86_64: "4823e89027f0bb1d7031399d6a5559a601132a2b8b1739db1425c062cea61f8a"  # proxysql-3.0.13-1-centos9.x86_64.rpm, 49470377B
   cves_patched:
-    - "CVE-2026-48772"
-    - "CVE-2026-48773"
-    - "GHSA-fvch-fpgq-pwfx"
-  source: "https://github.com/sysown/proxysql/releases/tag/v3.0.11"
+    - "GHSA-w9p8-gf9c-hffr"
+    - "GHSA-5xv5-24pg-gmq8"
+    - "GHSA-qhxc-2rc8-r6hh"
+  source: "https://github.com/sysown/proxysql/releases/tag/v3.0.13"
 
 pmm:
   version: "3.9.1"
