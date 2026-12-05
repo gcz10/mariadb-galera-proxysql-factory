@@ -164,11 +164,21 @@ Ta próba nie sprawdza power-loss ani odzyskiwania nieznanego `seqno: -1`.
    UUID, powtórz `make cluster-recover CLUSTER=<name> CONFIRM=yes BOOTSTRAP_NODE=<węzeł>`.
    Ten przebieg ustawi flagę na wybranym węźle, wykona bootstrap i dołączy
    pozostałe. Po sukcesie przejdź do weryfikacji.
-4. **Ręczna ścieżka dla utrzymującego się UUID nil:** użyj jej wyłącznie, gdy
-   wszystkie pliki `grastate.dat` są czytelne i poprawne poza nieznanym UUID,
-   a krok 2 potwierdził jedną historię i pozycje wszystkich węzłów. Jeśli
-   `safe_to_bootstrap` wybranego węzła wynosi `0`, ustaw `1`; nie zmieniaj UUID
-   ani `seqno` (ISC-65). Ustaw `SST_PASSWORD` w środowisku przed bootstrapem.
+4. **Ręczna ścieżka dla utrzymującego się UUID nil zakłada NOWĄ historię.**
+   Najpierw sprawdź, czy inny węzeł z tą samą najwyższą pozycją ma w
+   `grastate.dat` zapisany ten sam znany UUID; jeśli tak, wskaż go w kroku 3 i
+   pomiń ten krok. Galera 26.4.27 przyjmuje odzyskaną pozycję tylko wtedy, gdy
+   jej UUID zgadza się z UUID zapisanym w `grastate.dat`
+   ([`replicator_smm.cpp`](https://github.com/codership/galera/blob/release_26.4.27/galera/src/replicator_smm.cpp#L199-L210)).
+   Przy zapisanym UUID nil bootstrap nie ma pozycji i generuje nowy UUID klastra
+   ([`gcs_group.cpp`](https://github.com/codership/galera/blob/release_26.4.27/gcs/src/gcs_group.cpp#L664-L669),
+   w logu `Starting new group from scratch`). Dane wybranego węzła zostają, ale
+   każdy pozostały węzeł dołączy pełnym SST. Użyj tej ścieżki tylko po świadomej
+   decyzji o nowej historii, gdy wszystkie pliki `grastate.dat` są czytelne i
+   poprawne poza nieznanym UUID, a krok 2 potwierdził pozycje wszystkich węzłów.
+   Jeśli `safe_to_bootstrap` wybranego węzła wynosi `0`, ustaw `1`; nie zmieniaj
+   UUID ani `seqno` (ISC-65). Ustaw `SST_PASSWORD` w środowisku przed bootstrapem.
+   Po bootstrapie zapisz nowy `wsrep_cluster_state_uuid` w notatce z incydentu.
    ```bash
    ansible <node> -i clusters/<name>/inventory.yml -b -m shell \
      -a "sed -i 's/^safe_to_bootstrap: 0/safe_to_bootstrap: 1/' /var/lib/mysql/grastate.dat"
