@@ -57,7 +57,8 @@
         that:
           - proxysql.endpoint.type == 'keepalived_vip'
           - proxysql.endpoint.address | length > 0
-        fail_msg: "F8 wymaga proxysql.endpoint.type=keepalived_vip z ustawionym address."
+          - (proxysql.endpoint.automatic_failback | default(true)) is boolean
+        fail_msg: "F8 wymaga typu keepalived_vip, adresu i wartości logicznej dla opcjonalnego automatic_failback."
 
     # VRRP przenosi haslo w polu o stalej dlugosci i keepalived uzywa WYLACZNIE
     # osmiu pierwszych znakow (dokumentacja upstreamu). Haslo dluzsze nie jest
@@ -116,7 +117,7 @@
         owner: root
         group: root
         mode: "0755"
-      register: kl_script
+        validate: /bin/bash -n %s
 
     - name: "Wdróż konfigurację keepalived"
       ansible.builtin.template:
@@ -125,41 +126,32 @@
         owner: root
         group: root
         mode: "0600"
+        validate: /usr/sbin/keepalived --config-test -f %s
       register: kl_config
       no_log: true
 
     - name: "Włącz i uruchom keepalived przez systemd"
       ansible.builtin.systemd:
         name: keepalived
-        state: "{{ 'restarted' if (kl_config.changed or kl_script.changed) else 'started' }}"
+        # VRRP executes the script by path each interval. Replacing only
+        # the script does not require a restart (or moving the VIP).
+        state: >-
+          {{ 'started' if not kl_config.changed else
+             ('restarted' if proxysql.endpoint.automatic_failback | default(true) else 'reloaded') }}
         enabled: true
         daemon_reload: true
 
-    - name: "ISC-24: czekaj na VIP na węźle MASTER"
-      # pipefail nie zmienia semantyki: ip zawsze konczy sie rc=0, o wyniku
-      # decysuje grep; wyjscie ip to pojedyncze linie adresow, daleko
-      # ponizej bufora potoku, wiec grep -q nie moze wywolas SIGPIPE.
-      ansible.builtin.shell: >-
-        set -o pipefail;
-        ip -o -4 addr show dev {{ keepalived_interface }} | grep -q "{{ proxysql.endpoint.address }}/"
-      args:
-        executable: /bin/bash
-      register: vip_master_check
-      until: vip_master_check.rc == 0
-      retries: 15
-      delay: 2
-      changed_when: false
-      when: proxysql_node_idx | int == 1
-
-    - name: "ISC-26: BACKUP nie trzyma VIP gdy MASTER zdrowy"
-      ansible.builtin.shell: >-
-        set -o pipefail;
-        ip -o -4 addr show dev {{ keepalived_interface }} | grep -q "{{ proxysql.endpoint.address }}/"
-      args:
-        executable: /bin/bash
-      register: vip_backup_check
-      changed_when: false
-      failed_when: vip_backup_check.rc == 0
-      when: proxysql_node_idx | int != 1
-
-  handlers: []
+- name: "F8 — zweryfikuj własność VIP w całej parze"
+  hosts: proxysql
+  gather_facts: false
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: "ISC-24/26: potwierdź jednego zdrowego właściciela"
+      ansible.builtin.include_tasks:
+        file: tasks/f8_verify_vip.yml
+        apply:
+          tags: [f8_verify]
+      run_once: true
+      when: not ansible_check_mode
+      tags: [f8_verify]

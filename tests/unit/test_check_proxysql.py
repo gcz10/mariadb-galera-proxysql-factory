@@ -20,7 +20,10 @@ kontraktu. Ta sama lekcja co w test_deregister_rule_pattern.py.
 """
 
 import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import tempfile
 import unittest
 
 SCRIPT = os.path.join(
@@ -177,6 +180,45 @@ class CheckProxysqlQueryTests(unittest.TestCase):
         self.conn.commit()
 
         self.assertEqual(self.run_query(), 0)
+
+
+class CheckProxysqlSocketTests(unittest.TestCase):
+    def run_gate(self, sockets, uid="994"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            admin = root / "admin.cnf"
+            admin.touch()
+            tcp = root / "tcp"
+            tcp.write_text(sockets)
+            for name, body in {
+                "id": f"printf '%s\\n' {uid}",
+                "mariadb": "printf '2\\t1\\n'",
+                "timeout": 'shift; exec "$@"',
+            }.items():
+                command = root / name
+                command.write_text(f"#!/bin/sh\n{body}\n")
+                command.chmod(0o700)
+            env = os.environ | {
+                "PATH": f"{root}:{os.environ['PATH']}",
+                "PROXYSQL_ADMIN_CNF": str(admin),
+                "PROXYSQL_TCP_TABLE": str(tcp),
+            }
+            return subprocess.run(["bash", SCRIPT], env=env, capture_output=True, timeout=6).returncode
+
+    def test_only_a_wildcard_listener_owned_by_proxysql_can_pass(self):
+        listener = " 13: 00000000:1791 00000000:0000 0A 00000000:00000000 00:00000000 00000000 994 0 26288\n"
+        for sockets, expected in (
+            (listener, 0),
+            ("", 1),
+            (listener.replace(" 994 ", " 993 "), 1),
+            (listener.replace(" 0A ", " 01 "), 1),
+            (listener.replace(":1791", ":1790"), 1),
+            (listener.replace("00000000:1791", "0100007F:1791"), 1),
+        ):
+            with self.subTest(sockets=sockets):
+                self.assertEqual(self.run_gate(sockets), expected)
+        self.assertEqual(self.run_gate(listener.replace(" 994 ", " 0 "), uid="0"), 1)
+
 
 
 if __name__ == "__main__":

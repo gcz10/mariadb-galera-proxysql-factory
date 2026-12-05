@@ -18,13 +18,35 @@ patrz `tests/validation/probe-role-contract.py`).
 
 ## Konsumenci
 
-- `playbooks/f8_keepalived.yml:113,122` — `/usr/local/bin/check_proxysql.sh`
-  (0755) + `/etc/keepalived/keepalived.conf` (0600); systemd restart gdy
-  `kl_config` lub `kl_script` zmienione.
+- `playbooks/f8_keepalived.yml` — zarządza skryptem sondy i konfiguracją VRRP.
+  Skrypt wchodzi w następnym cyklu. Zmiana konfiguracji bez automatycznego
+  powrotu VIP jest stosowana przez przeładowanie Keepalived.
 
 ## Kontrakty
 
-Health-check decyduje o utrzymaniu VIP-a (węzeł odpowiadający TCP, ale
-zwracający błędy backendom, traci VIP — zapobiega „czarnej dziurze" endpointu).
+VIP zostaje na zdrowym proxy, gdy nie ma jeszcze najemców albo co najmniej
+jeden najemca ma writera `ONLINE`. Przy aktywnych grupach bez żadnego writera
+Keepalived wycofuje VIP z instancji. To kontrola lokalnego nasłuchu i routingu,
+nie zastępstwo za próbę SQL aplikacji przez VIP.
 Zmiana ścieżki/tożsamości admin-check.cnf = zmiana kontraktu z warstwą
 wspólną (`make platform-proxysql`).
+
+## Powrót VIP i ręczne przeniesienie ruchu
+
+`proxysql.endpoint.automatic_failback` należy do platformy, nie do najemcy.
+Bez tego pola VIP wraca na preferowane proxy. Po ustawieniu `false` zdrowe
+proxy, które przejęło ruch, zachowuje VIP po powrocie drugiego węzła.
+F8 sprawdza właściciela na wszystkich proxy, także przy `--limit`.
+
+Jeśli trzeba przenieść VIP ręcznie, zrób to w oknie serwisowym:
+
+1. Ustal bieżącego właściciela na podstawie adresów na obu hostach. Potwierdź,
+   że docelowe proxy ma aktywny Keepalived, przechodzi `/usr/local/bin/check_proxysql.sh`
+   oraz obsługuje połączenia TLS każdego najemcy ze strony aplikacji.
+2. Na bieżącym właścicielu wykonaj `systemctl stop keepalived`. Nie zatrzymuj
+   ProxySQL ani Galery. Potwierdź, że tylko docelowe proxy ma VIP i że SQL
+   przez VIP działa dla każdego najemcy. Jeśli przejęcie się nie uda, wznów
+   Keepalived na wyjściowym hoście i sprawdź właściciela ponownie.
+3. Na wyjściowym hoście wykonaj `systemctl start keepalived`. Przy
+   `automatic_failback: false` uruchomiony węzeł pozostaje zapasowy, dopóki
+   bieżący właściciel jest zdrowy. Potwierdź ponownie stan VIP i SQL.

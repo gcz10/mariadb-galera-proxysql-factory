@@ -1,0 +1,17 @@
+---
+# Even a one-host rollout must rule out a second owner on the unmodified peer.
+- name: "Odczytaj adres VIP na każdym proxy platformy"
+  ansible.builtin.command:
+    argv: [ip, -o, -4, address, show, to, "{{ proxysql.endpoint.address }}/32"]
+  delegate_to: "{{ keepalived_peer }}"
+  loop: "{{ groups['proxysql'] }}"
+  loop_control:
+    loop_var: keepalived_peer
+  register: keepalived_peer_vips
+  changed_when: false
+
+- name: "Ustal właścicieli VIP z odczytów wszystkich proxy"
+  ansible.builtin.set_fact:
+    keepalived_vip_owners: >-
+      {{ keepalived_peer_vips.results | rejectattr('stdout', 'equalto', '')
+         | map(attribute='keepalived_peer') | list }}

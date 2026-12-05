@@ -1,0 +1,49 @@
+---
+- name: "Przy automatycznym powrocie poczekaj na preferowanego właściciela"
+  ansible.builtin.command:
+    argv: [ip, -o, -4, address, show, to, "{{ proxysql.endpoint.address }}/32"]
+  delegate_to: "{{ keepalived_peer }}"
+  loop: "{{ groups['proxysql'] }}"
+  loop_control:
+    loop_var: keepalived_peer
+  register: keepalived_preferred_vip
+  until: keepalived_preferred_vip.stdout | length > 0
+  retries: 20
+  delay: 2
+  changed_when: false
+  when:
+    - proxysql.endpoint.automatic_failback | default(true)
+    - hostvars[keepalived_peer].proxysql_node_idx | int == 1
+
+- name: "Sprawdź parę po wdrożeniu"
+  ansible.builtin.import_tasks: f8_read_vip_owners.yml
+
+- name: "Daj VRRP czas na wybór właściciela po zimnym starcie"
+  ansible.builtin.pause:
+    seconds: 8
+  when: not keepalived_vip_owners
+
+- name: "Powtórz odczyt tylko gdy jeszcze nie było właściciela"
+  ansible.builtin.include_tasks: f8_read_vip_owners.yml
+  when: not keepalived_vip_owners
+
+- name: "Odrzuć brak lub wielu właścicieli VIP"
+  ansible.builtin.assert:
+    that:
+      - keepalived_vip_owners | length == 1
+      - >-
+        not (proxysql.endpoint.automatic_failback | default(true))
+        or hostvars[keepalived_vip_owners[0]].proxysql_node_idx | int == 1
+    fail_msg: "VIP {{ proxysql.endpoint.address }}: nieprawidłowi właściciele: {{ keepalived_vip_owners }}."
+
+- name: "Potwierdź aktywny Keepalived na właścicielu VIP"
+  ansible.builtin.command:
+    argv: [systemctl, is-active, --quiet, keepalived.service]
+  delegate_to: "{{ keepalived_vip_owners[0] }}"
+  changed_when: false
+
+- name: "Potwierdź zdrowie ProxySQL na właścicielu VIP"
+  ansible.builtin.command:
+    argv: [/usr/local/bin/check_proxysql.sh]
+  delegate_to: "{{ keepalived_vip_owners[0] }}"
+  changed_when: false

@@ -220,6 +220,11 @@
             "port": {
               "type": "integer",
               "default": 6033
+            },
+            "automatic_failback": {
+              "type": "boolean",
+              "default": true,
+              "description": "False: preferowane proxy nie odbiera VIP zdrowemu właścicielowi po powrocie."
             }
           }
         }

@@ -1,7 +1,7 @@
 # Keepalived — redundantny endpoint ProxySQL (VIP).
 # Generowany z repo (F8). Nie wpisuj danych klastra na stałe.
 # VRRP unicast — peerzy explicite (unicast_peer), niezaleznie od multicast mostu Proxmox.
-# MASTER = proxysql_node_idx 1; pozostałe = BACKUP z niższym priorytetem.
+# Najwyższy priorytet ma proxysql_node_idx 1; oba węzły startują w stanie BACKUP.
 
 global_defs {
     # Obie dyrektywy sa WYMAGANE: bez enable_script_security keepalived 2.x odmawia
@@ -53,8 +53,11 @@ vrrp_instance PROXYSQL_VIP {
     virtual_router_id {{ keepalived_virtual_router_id }}
     priority {{ 150 if proxysql_node_idx | int == 1 else 100 }}
     advert_int 1
-    # Powrót MASTERA nie może ściągać VIP natychmiast, aby zapobiec flappingowi przy awariach.
+{% if proxysql.endpoint.automatic_failback | default(true) %}
     preempt_delay {{ proxysql_endpoint_preempt_delay | default(30) }}
+{% else %}
+    nopreempt
+{% endif %}
     # Gratuitous ARP — ochrona przed zatrutym/nieodswiezonym ARP na switchach/hypervisorach
     garp_master_delay 1
     garp_master_repeat 2

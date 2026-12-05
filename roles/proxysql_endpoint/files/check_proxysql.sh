@@ -65,12 +65,9 @@ row=$(timeout 2 mariadb --defaults-extra-file="$ADMIN_CNF" \
         JOIN runtime_mysql_galera_hostgroups g
           ON s.hostgroup_id = g.writer_hostgroup
        WHERE g.active = 1 AND s.status = 'ONLINE')" 2>/dev/null) || exit 1
-# shellcheck disable=SC2086 # celowy split po tabulatorze z -N -B
-set -- $row
-active_groups=${1:-0}
-online_writers=${2:-0}
-if [ "$active_groups" -gt 0 ]; then
-  [ "$online_writers" -ge 1 ] || exit 1
+[[ $row =~ ^([0-9]+)[[:blank:]]+([0-9]+)$ ]] || exit 1
+if [ "${BASH_REMATCH[1]}" -gt 0 ]; then
+  [ "${BASH_REMATCH[2]}" -ge 1 ] || exit 1
 fi
 
 exit 0

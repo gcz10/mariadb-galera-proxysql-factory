@@ -25,7 +25,6 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -69,18 +68,9 @@ def install_timeout_shim(workdir: Path) -> None:
 
 
 class PlatformVipContractTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # Bramka najpierw sprawdza port klienta 6033; bez nasluchu konczy sie
-        # na kroku 1 i nigdy nie doszlaby do liczenia writerow.
-        cls._listener = socket.socket()
-        cls._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        cls._listener.bind(("127.0.0.1", 6033))
-        cls._listener.listen(8)
-        cls.addClassCleanup(cls._listener.close)
 
     def run_gate_process(
-        self, groups: int, writers: int, admin_fails: bool = False, credentials: bool = True
+        self, groups: int, writers: int, admin_fails: bool = False, credentials: bool = True, *, admin_empty: bool = False
     ) -> "subprocess.CompletedProcess[str]":
         """Uruchamia PRAWDZIWY skrypt bramki z klientem zwracajacym zadany stan.
 
@@ -96,7 +86,7 @@ class PlatformVipContractTests(unittest.TestCase):
         client = workdir / "mariadb"
         client.write_text(
             "#!/bin/sh\n"
-            + ("exit 1\n" if admin_fails else f"printf '{groups}\\t{writers}\\n'\n"),
+            + ("exit 1\n" if admin_fails else "exit 0\n" if admin_empty else f"printf '{groups}\\t{writers}\\n'\n"),
             encoding="utf-8",
         )
         client.chmod(0o755)
@@ -191,6 +181,7 @@ class PlatformVipContractTests(unittest.TestCase):
     def test_gate_withdraws_the_vip_when_the_admin_interface_fails(self):
         """Nieczytelny stan pary = brak dowodu, ze jest komu obsluzyc ruch."""
         self.assertNotEqual(self.run_gate(2, 2, admin_fails=True), 0)
+        self.assertNotEqual(self.run_gate_process(2, 2, admin_empty=True).returncode, 0)
 
     def test_missing_credentials_fail_closed_instead_of_grading_a_port(self):
         """Brak admin-check.cnf nie może zamienić bramki w sondę portu 6033.
@@ -198,8 +189,8 @@ class PlatformVipContractTests(unittest.TestCase):
         Zmierzony defekt: przy otwartym porcie klienta i ZERO writerow ONLINE
         bramka zwracała 1 z plikiem poswiadczen i 0 bez niego — Keepalived
         trzymał VIP na instancji odpowiadającej błędem na każde zapytanie.
-        Port 6033 odpowiada tu celowo (nasluch z setUpClass): werdykt musi
-        pochodzić z braku tozsamosci admina, nie z zamknietego portu.
+        Fixture listenera jest zdrowy: werdykt musi pochodzić z braku
+        tożsamości admina, nie z wyniku sondy portu.
         """
         result = self.run_gate_process(2, 2, credentials=False)
         self.assertNotEqual(result.returncode, 0)
