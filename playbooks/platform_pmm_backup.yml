@@ -21,7 +21,7 @@
   become: true
   gather_facts: false
   vars:
-    infra_services: "{{ platform.infra.services | default(['pmm', 'minio', 'maildev']) }}"
+    infra_services: "{{ platform.infra.services }}"
     pmm_backup: "{{ monitoring.pmm.scheduled_backup | default({}) }}"
     pmm_backup_enabled: "{{ pmm_backup | length > 0 }}"
     pmm_backup_bucket: "{{ platform.name }}-pmm-backups"

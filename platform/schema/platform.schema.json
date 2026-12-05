@@ -21,7 +21,8 @@
       "required": [
         "name",
         "environment",
-        "rocky_linux_major"
+        "rocky_linux_major",
+        "infra"
       ],
       "additionalProperties": false,
       "properties": {
@@ -49,7 +50,7 @@
         "infra": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Uslugi warstwy wspolnej na hoscie grupy infra. Pominiecie = pelny zestaw (zgodnosc wstecz). Rozdzielenie istnieje, bo monitoring, magazyn kopii i relay maja rozne cykle zycia: przebudowa jednego nie moze niszczyc pozostalych.",
+          "description": "Uslugi warstwy wspolnej na hoscie grupy infra. Wymagane jawnie: domyslny pelny zestaw stawial MinIO tam, gdzie magazyn kopii jest gdzie indziej, a walidatory czytaly brak klucza jako brak uslug. Rozdzielenie istnieje, bo monitoring, magazyn kopii i relay maja rozne cykle zycia: przebudowa jednego nie moze niszczyc pozostalych.",
           "properties": {
             "services": {
               "type": "array",

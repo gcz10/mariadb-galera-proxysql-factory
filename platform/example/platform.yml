@@ -23,6 +23,9 @@ platform:
   # i braku hostow infra; kontrakt: profiles/README.md.
   environment: "laboratory"
   rocky_linux_major: 10
+  infra:
+    # Uslugi hosta `infra`; [] gdy PMM, S3 i SMTP dostarcza ktos inny.
+    services: ["pmm", "minio", "maildev"]
 
 versions:
   # `locked` bierze dokladnie wersje z lockfile'a; `candidate` dopuszcza

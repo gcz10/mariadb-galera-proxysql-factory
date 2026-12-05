@@ -126,7 +126,7 @@ class InfraHostSelectionTests(unittest.TestCase):
     def test_hosted_services_in_lab_target_the_infra_host(self):
         for name, expression in self.expressions.items():
             for environment in ("laboratory", "staging"):
-                for services in (["pmm", "minio", "maildev"], ["minio"], UNDECLARED):
+                for services in (["pmm", "minio", "maildev"], ["minio"]):
                     with self.subTest(play=name, environment=environment, services=services):
                         self.assertEqual(host_pattern(expression, environment, services), "infra")
 
@@ -134,8 +134,9 @@ class InfraHostSelectionTests(unittest.TestCase):
         """`all:!all` = pusty zbior hostow: play jest pomijany, nic sie nie laczy."""
         for name, expression in self.expressions.items():
             for environment in ("laboratory", "staging", "production"):
-                with self.subTest(play=name, environment=environment, services=[]):
-                    self.assertEqual(host_pattern(expression, environment, []), "all:!all")
+                for services in ([], UNDECLARED):
+                    with self.subTest(play=name, environment=environment, services=services):
+                        self.assertEqual(host_pattern(expression, environment, services), "all:!all")
 
     def test_production_never_targets_the_infra_host(self):
         """Nawet zadeklarowane (bledne) uslugi nie wybieraja hosta w produkcji."""
@@ -179,7 +180,7 @@ class InfraDeclarationGateBehaviorTests(unittest.TestCase):
 
     def test_production_rejects_hosted_services_even_without_an_infra_host(self):
         for infra_hosts in (0, 1):
-            for services in (["pmm"], ["pmm", "minio", "maildev"], UNDECLARED):
+            for services in (["pmm"], ["pmm", "minio", "maildev"]):
                 with self.subTest(infra_hosts=infra_hosts, services=services):
                     proc = self.run_gate(platform_definition("production", services), infra_hosts)
                     self.assertNotEqual(proc.returncode, 0, proc.stdout)
@@ -195,11 +196,17 @@ class InfraDeclarationGateBehaviorTests(unittest.TestCase):
 
     def test_declared_services_without_exactly_one_infra_host_do_not_pass(self):
         """Play `hosts: infra` bez hosta konczy sie kodem 0 — to nie jest wdrozenie."""
-        for services in (["pmm", "minio", "maildev"], UNDECLARED):
-            with self.subTest(services=services):
-                proc = self.run_gate(platform_definition("laboratory", services), 0)
+        proc = self.run_gate(platform_definition("laboratory", ["pmm", "minio", "maildev"]), 0)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("wymagany 1", proc.stdout)
+        self.assertNotIn("INFRA NO-OP", proc.stdout)
+
+    def test_undeclared_services_are_rejected_before_any_host(self):
+        for environment in ("laboratory", "production"):
+            with self.subTest(environment=environment):
+                proc = self.run_gate(platform_definition(environment), 1)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout)
-                self.assertIn("wymagany 1", proc.stdout)
+                self.assertIn("Zadeklaruj platform.infra.services", proc.stdout)
                 self.assertNotIn("INFRA NO-OP", proc.stdout)
 
     def test_lab_with_one_infra_host_passes_the_gate_unchanged(self):
