@@ -94,6 +94,21 @@ f15_cluster_rules:
     severity: "critical"
     noDataState: "Alerting"
 
+  - uid: "{{ f15_uid_prefix }}-app-sql"
+    requires_app_sql_probe: true
+    title: "Application SQL path unavailable or unobserved"
+    expr: >-
+      clamp_max(
+        ((min(isa_app_sql_probe_success{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0)) != bool 1)
+        + ((time() - (min(isa_app_sql_probe_last_attempt_unixtime{cluster="{{ cluster_label }}",service_name="{{ cluster_label }}-app-sql-probe",probe_host={{ monitoring.app_sql_probe.host | to_json }}}) or vector(0))) > bool 180),
+        1)
+    summary: >-
+      Brak udanego, świeżego zapytania SQL przez endpoint aplikacyjny klastra {{ cluster_label }}.
+      Sprawdź sondę na {{ monitoring.app_sql_probe.host }}, TLS frontendu, logowanie i trasę do backendu.
+    severity: "critical"
+    noDataState: "Alerting"
+    pending_for: "0s"
+
   - uid: "{{ f15_uid_prefix }}-backup-failed"
     requires_backup: true
     title: "Backup run failed"

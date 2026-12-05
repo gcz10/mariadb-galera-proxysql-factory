@@ -99,7 +99,8 @@
                 | rejectattr('requires_tls', 'defined')
                 | rejectattr('requires_backup', 'defined')
                 | rejectattr('requires_s3_retention', 'defined')
-                | rejectattr('requires_restore_drill', 'defined') | list)
+                | rejectattr('requires_restore_drill', 'defined')
+                | rejectattr('requires_app_sql_probe', 'defined') | list)
                + (f15_cluster_rules | selectattr('requires_tls', 'defined') | list
                   if tls_full | bool else [])
                + (f15_cluster_rules | selectattr('requires_backup', 'defined') | list
@@ -108,7 +109,9 @@
                   if ((backup | default({})).enabled | default(false) | bool)
                      and ((backup | default({})).destination | default('')) == 's3' else [])
                + (f15_cluster_rules | selectattr('requires_restore_drill', 'defined') | list
-                  if restore_drill_enabled | bool else [])) }}
+                  if restore_drill_enabled | bool else [])
+               + (f15_cluster_rules | selectattr('requires_app_sql_probe', 'defined') | list
+                  if monitoring.app_sql_probe is defined else [])) }}
   pre_tasks:
     - name: "Wymagaj PMM_ADMIN_PASSWORD i adresu alertów"
       ansible.builtin.assert:

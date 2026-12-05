@@ -11,7 +11,7 @@
         cluster-restore-drill cluster-rolling-restart cluster-patch cluster-upgrade-plan cluster-upgrade-node \
         cluster-drift cluster-remove-node-plan cluster-remove-node cluster-node-reset cluster-node-rejoin cluster-alerts \
         lab-galera-verify lab-proxysql-verify lab-endpoint-verify lab-failover-test lab-failover-hard-test cluster-tls-rotate \
-        cluster-app-host lab-app-verify lab-app-bench lab-app-degradation-test \
+        cluster-app-host cluster-app-sql-probe lab-app-verify lab-app-bench lab-app-degradation-test \
         lab-split-brain-test lab-backup-verify lab-restore-verify lab-backup-impact \
         lab-hardening-verify lab-selinux-verify lab-tls-expired-verify lab-monitoring-verify lab-rolling-restart-verify \
         lab-upgrade-plan-verify lab-patch-verify lab-drift-verify lab-gcache-verify lab-seed-smoke lab-seed-dataset lab-proxysql-failover-test lab-admin-isolation-verify lab-post-build-gate \
@@ -645,10 +645,13 @@ cluster-app-host:  ## Przygotuj host aplikacyjny (klient + CA klastra) dla grupy
 	$(cluster_guard)
 	ansible-playbook playbooks/app_host.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS)
 
-# Jedyna sonda patrzaca na klaster OCZAMI APLIKACJI: po sieci, przez VIP, klientem
-# z lockfile'a. Pozostale patrza z hosta kontrolnego albo z samych wezlow, przez co
-# przepuscily dwa realne defekty widoczne tylko stad (weryfikacja certu przez VIP,
-# blad protokolu zamiast bledu bazy przy utracie kworum).
+cluster-app-sql-probe:  ## Wdróż lub usuń sondę SQL per klaster (monitoring.app_sql_probe)
+	$(cluster_guard)
+	@: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"
+	ansible-playbook playbooks/f11_app_sql_probe.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS)
+
+# Pełny kontrakt aplikacyjny z hosta app: zapis i odczyt po ścieżce TLS.
+# Do ciągłego, niedestrukcyjnego pomiaru służy cluster-app-sql-probe.
 lab-app-verify:  ## Zweryfikuj kontrakt aplikacyjny z hosta `app` (TLS, read-your-writes, transakcje, jeden writer)
 	$(cluster_guard)
 	@: "$${APP_DB_PASSWORD:?Ustaw APP_DB_PASSWORD poza repozytorium}"

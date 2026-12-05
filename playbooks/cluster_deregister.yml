@@ -83,6 +83,12 @@
         quiet: true
       when: galera_backup_managed_minio | bool
 
+- name: "F11 — usuń sondę aplikacyjną i jej rejestrację przed sprzątaniem PMM"
+  ansible.builtin.import_playbook: f11_app_sql_probe.yml
+  vars:
+    app_sql_probe_state: absent
+  when: monitoring.app_sql_probe is defined
+
 - name: "F15/F11 — usun reguly alertow, contact point, folder i inwentarz PMM"
   hosts: localhost
   connection: local

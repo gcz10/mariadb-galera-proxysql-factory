@@ -97,6 +97,10 @@ def semantic_errors(platform, groups):
                 f"przy wyciaganiu warstwy z cluster.yml"
             )
 
+    probe_ports = (platform.get("network") or {}).get("app_sql_probe_ports", {})
+    for host in sorted(probe_ports.keys() - groups.get("app", {}).keys()):
+        errors.append(f"network.app_sql_probe_ports: {host!r} nie należy do grupy 'app' platformy")
+
     proxysql_hosts = groups.get("proxysql", {})
     expected = (platform.get("proxysql") or {}).get("nodes_expected")
     if expected is not None and len(proxysql_hosts) != int(expected):

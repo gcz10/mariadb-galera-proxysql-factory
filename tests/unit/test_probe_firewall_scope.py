@@ -80,6 +80,23 @@ class ProbeFirewallScopeTests(unittest.TestCase):
         self.assertEqual(proxy, "192.0.2.21")
         self.assertEqual(infra, "192.0.2.31")
 
+    def test_metrics_ports_are_expected_only_on_the_owner_app_host(self):
+        config = {
+            "platform": {"name": "probe-platform"},
+            "network": {**CONFIG["network"], "app_sql_probe_ports": {"a1": [9198, 9199]}},
+        }
+        module = load_probe(PLATFORM_INVENTORY, config)
+        expected = {
+            'rule family="ipv4" source address="192.0.2.70/32" port port="9198" protocol="tcp" accept',
+            'rule family="ipv4" source address="192.0.2.70/32" port port="9199" protocol="tcp" accept',
+        }
+        for host in ("a1", "p1", "i1"):
+            with self.subTest(host=host):
+                actual = {rule for rule in module.expected_rules(host) if any(
+                    f'port="{port}"' in rule for port in (9198, 9199)
+                )}
+                self.assertEqual(actual, expected if host == "a1" else set())
+
     def test_owner_group_without_hosts_yields_nothing_to_measure(self):
         config = dict(CONFIG, platform={"name": "probe-platform"})
         module = load_probe({"all": {"children": {"galera": {"hosts": {}}}}}, config)

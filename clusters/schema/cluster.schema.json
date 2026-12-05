@@ -535,6 +535,12 @@
         "pmm"
       ],
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"required": ["app_sql_probe"]},
+          "then": {"properties": {"enabled": {"const": true}}}
+        }
+      ],
       "properties": {
         "pmm": {
           "type": "object",
@@ -566,6 +572,34 @@
               "type": "string",
               "minLength": 1,
               "description": "Sciezka w repo do CA, ktore wystawilo certyfikat serwera PMM (np. pki/<platforma>/ca.pem). Wymagana przez klientow do weryfikacji serwera PMM, gdy validate_certs: true."
+            }
+          }
+        },
+        "app_sql_probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["host", "metrics_port"],
+          "properties": {
+            "host": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.-]+$",
+              "description": "Host z grupy app lub synthetic, osiągający endpoint aplikacyjny."
+            },
+            "metrics_port": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 65535,
+              "description": "Port unikalny dla tej sondy na hoście źródłowym."
+            },
+            "metrics_address": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Lokalny adres IP dla PMM; domyślnie app_node_address albo ansible_host."
+            },
+            "client_path": {
+              "type": "string",
+              "pattern": "^/",
+              "description": "Bezwzględna ścieżka klienta MariaDB; domyślnie /usr/bin/mariadb."
             }
           }
         },

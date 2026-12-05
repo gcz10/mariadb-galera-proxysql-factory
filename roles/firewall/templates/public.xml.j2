@@ -61,4 +61,13 @@
   </rule>
 {% endfor %}
 {% endif %}
+{% if 'app' in group_names %}
+{% for rule in firewall_app_probe_rules %}
+  <rule family="ipv4">
+    <source address="{{ rule.0 }}"/>
+    <port port="{{ rule.1 }}" protocol="tcp"/>
+    <accept/>
+  </rule>
+{% endfor %}
+{% endif %}
 </zone>

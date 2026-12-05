@@ -81,6 +81,9 @@ monitoring:
     validate_certs: true
     ca_reference: "pki/xenonv17/ca.pem"
     credentials_revision: 2
+  app_sql_probe:
+    host: x17app
+    metrics_port: 9198
   alerts:
     email: "ops@claude.local"
     folder_uid: ""

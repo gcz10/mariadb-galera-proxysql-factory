@@ -1,0 +1,153 @@
+---
+- name: "Zainstaluj lub zaktualizuj dedykowaną usługę sondy"
+  when: app_sql_probe_present
+  block:
+    - name: "Sprawdź dostępność klienta MariaDB na hoście źródłowym"
+      ansible.builtin.stat:
+        path: "{{ app_sql_probe_client }}"
+        follow: true
+      register: app_sql_probe_client_stat
+
+    - name: "Wymagaj dostępnego klienta, bez instalowania pakietów aplikacji"
+      ansible.builtin.assert:
+        that:
+          - app_sql_probe_client_stat.stat.isreg | default(false)
+          - app_sql_probe_client_stat.stat.executable | default(false)
+        fail_msg: "Zainstaluj klienta MariaDB na hoście {{ app_sql_probe_host }} lub wskaż jego ścieżkę w monitoring.app_sql_probe.client_path."
+        quiet: true
+
+    - name: "Utwórz dedykowany katalog instalacji sondy"
+      ansible.builtin.file:
+        path: "{{ app_sql_probe_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: "Zainstaluj kod sondy"
+      ansible.builtin.copy:
+        src: app-sql-probe.py
+        dest: "{{ app_sql_probe_dir }}/probe.py"
+        owner: root
+        group: root
+        mode: "0644"
+      register: app_sql_probe_script
+
+    - name: "Zapisz deklarację endpointu i oczekiwanych backendów"
+      ansible.builtin.copy:
+        dest: "{{ app_sql_probe_dir }}/probe.json"
+        content: |
+          {{ {'cluster': app_sql_probe_cluster,
+              'probe_host': app_sql_probe_host,
+              'client': app_sql_probe_client,
+              'endpoint': proxysql.endpoint.address,
+              'sql_port': proxysql.endpoint.port | int,
+              'wsrep_cluster': galera.cluster_name,
+              'wsrep_nodes': groups['galera'],
+              'metrics_address': app_sql_probe_metrics_address,
+              'metrics_port': app_sql_probe.metrics_port | int,
+              'monitoring_cidrs': network.monitoring_cidrs} | to_nice_json }}
+        owner: root
+        group: root
+        mode: "0644"
+      register: app_sql_probe_config
+
+    - name: "Wgraj wyłącznie CA frontendu ProxySQL (nie CA backendu)"
+      ansible.builtin.copy:
+        src: "{{ app_sql_probe_ca_file }}"
+        dest: "{{ app_sql_probe_dir }}/frontend-ca.pem"
+        owner: root
+        group: root
+        mode: "0644"
+      register: app_sql_probe_ca
+
+    - name: "Zapisz profil klienta najemcy jako poświadczenie systemd"
+      ansible.builtin.copy:
+        dest: "{{ app_sql_probe_dir }}/client.cnf"
+        content: |
+          [client]
+          user={{ proxysql.app_user | to_json(ensure_ascii=false) }}
+          password={{ app_sql_probe_password | to_json(ensure_ascii=false) }}
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      diff: false
+      register: app_sql_probe_credentials
+
+    - name: "Zainstaluj jednostkę startującą wraz z hostem"
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ app_sql_probe_unit }}"
+        content: |
+          [Unit]
+          Description=ISA application-path SQL probe ({{ app_sql_probe_cluster }})
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=exec
+          DynamicUser=true
+          LoadCredential=client.cnf:{{ app_sql_probe_dir }}/client.cnf
+          LoadCredential=frontend-ca.pem:{{ app_sql_probe_dir }}/frontend-ca.pem
+          ExecStart=/usr/bin/python3 {{ app_sql_probe_dir }}/probe.py {{ app_sql_probe_dir }}/probe.json
+          Restart=on-failure
+          RestartSec=5s
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+          LimitCORE=0
+
+          [Install]
+          WantedBy=multi-user.target
+        owner: root
+        group: root
+        mode: "0644"
+      register: app_sql_probe_service
+
+    - name: "Włącz sondę i przeładuj ją po zmianie konfiguracji lub poświadczeń"
+      ansible.builtin.systemd_service:
+        name: "{{ app_sql_probe_unit }}"
+        daemon_reload: "{{ app_sql_probe_service.changed }}"
+        enabled: true
+        state: >-
+          {{ 'restarted' if (app_sql_probe_service.changed or app_sql_probe_script.changed or
+                             app_sql_probe_config.changed or app_sql_probe_ca.changed or
+                             app_sql_probe_credentials.changed) else 'started' }}
+      when: not ansible_check_mode or not app_sql_probe_service.changed
+
+    - name: "Poczekaj na nasłuch dedykowanego endpointu metryk"
+      ansible.builtin.wait_for:
+        host: "{{ app_sql_probe_metrics_address }}"
+        port: "{{ app_sql_probe.metrics_port | int }}"
+        timeout: 15
+      when: not ansible_check_mode
+
+- name: "Usuń tylko komponenty tego najemcy z hosta źródłowego"
+  when: not app_sql_probe_present
+  block:
+    - name: "Sprawdź, czy jednostka tego najemcy wciąż istnieje"
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/{{ app_sql_probe_unit }}"
+      register: app_sql_probe_unit_stat
+
+    - name: "Zatrzymaj i wyłącz sondę przed usunięciem poświadczeń"
+      ansible.builtin.systemd_service:
+        name: "{{ app_sql_probe_unit }}"
+        enabled: false
+        state: stopped
+      when: app_sql_probe_unit_stat.stat.exists
+
+    - name: "Usuń jednostkę, kod, zaufane CA i plik poświadczeń tego najemcy"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/etc/systemd/system/{{ app_sql_probe_unit }}"
+        - "{{ app_sql_probe_dir }}"
+
+    - name: "Przeładuj konfigurację systemd po usunięciu jednostki"
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: app_sql_probe_unit_stat.stat.exists

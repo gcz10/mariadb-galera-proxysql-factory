@@ -177,6 +177,13 @@ def expected_rules(host: str) -> set[str]:
             for port in INGRESS["database_cluster"]
         )
 
+    if "app" in OWNED_GROUPS and host in hosts("app"):
+        rules.update(
+            port_rule(cidr, port)
+            for cidr in NETWORK["monitoring_cidrs"]
+            for port in NETWORK.get("app_sql_probe_ports", {}).get(host, ())
+        )
+
     return rules
 
 

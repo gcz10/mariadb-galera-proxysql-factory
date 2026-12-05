@@ -16,8 +16,17 @@
 # keepalived + this gate), so the credential file exists before the gate runs.
 set -o pipefail
 
-# 1. Client port (6033) must accept TCP connections.
-timeout 2 bash -c 'true </dev/tcp/127.0.0.1/6033' 2>/dev/null || exit 1
+# Check a wildcard IPv4 listener owned by the package's dedicated ProxySQL UID
+# without opening a client session. In the SELinux keepalived_t domain TCP
+# diag is denied, and ss -p scans unrelated descriptors, flooding kernel audit.
+proxy_uid=$(timeout 1 id -u proxysql 2>/dev/null) || exit 1
+[[ $proxy_uid =~ ^[0-9]+$ && $proxy_uid != 0 ]] || exit 1
+# Fields: local address (00000000:1791 = 0.0.0.0:6033), state (0A =
+# LISTEN), socket UID. procfs does not expose the per-socket backlog limit.
+timeout 1 awk -v uid="$proxy_uid" '
+  $2 == "00000000:1791" && $4 == "0A" && $8 == uid { found = 1; exit }
+  END { exit !found }
+' "${PROXYSQL_TCP_TABLE:-/proc/net/tcp}" 2>/dev/null || exit 1
 
 # 2. Rozroznij DWA rozne stany, ktore stara wersja sklejala w jeden:
 #

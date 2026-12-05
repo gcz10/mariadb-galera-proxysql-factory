@@ -30,6 +30,8 @@ network:
   # porty administracyjne infra.
   administration_cidrs: ["192.168.1.0/24", "192.168.10.0/24"]
   monitoring_cidrs: ["192.168.1.70/32"]
+  app_sql_probe_ports:
+    x17app: [9198, 9199]
 monitoring:
   pmm:
     server_url: "https://192.168.1.70"

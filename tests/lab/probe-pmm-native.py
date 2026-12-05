@@ -290,7 +290,7 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
 
     Reguly czytamy BLOKAMI, nie pojedyncza regexpa po UID: kazdy wpis moze
     nosic marker (`shared`, `requires_tls`, `requires_backup`,
-    `requires_s3_retention`, `requires_restore_drill`), ktory decyduje, czy regula w ogole powstaje dla
+    `requires_s3_retention`, `requires_restore_drill`, `requires_app_sql_probe`), ktory decyduje, czy regula w ogole powstaje dla
     TEGO klastra. Sama lista UID-ow tego nie widzi i sonda zadalaby od klastra
     regul, ktorych f15 u niego swiadomie nie tworzy. Bramki sa TE SAME, co
     `f15_effective_rules` w f15_alerts.yml.
@@ -300,6 +300,7 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
     rule_blocks = re.split(r'^\s*-\s*uid:\s*', alerts_source, flags=re.M)[1:]
     rule_suffixes, shared_suffixes = [], []
     tls_suffixes, backup_suffixes, restore_suffixes, retention_suffixes = [], [], [], []
+    app_sql_suffixes = []
     for block in rule_blocks:
         m = re.match(
             r'"(?P<scope>isa-(?:\{\{\s*cluster_label\s*\}\}|shared)|'
@@ -319,6 +320,8 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
             tls_suffixes.append(suffix)
         elif re.search(r'^\s+requires_restore_drill:\s*true', body, re.M):
             restore_suffixes.append(suffix)
+        elif re.search(r'^\s+requires_app_sql_probe:\s*true', body, re.M):
+            app_sql_suffixes.append(suffix)
         elif re.search(r'^\s+requires_backup:\s*true', body, re.M):
             backup_suffixes.append(suffix)
         elif re.search(r'^\s+requires_s3_retention:\s*true', body, re.M):
@@ -351,6 +354,8 @@ def expected_alert_rule_uids(cluster_config, alerts_source):
         # (`restore_test_schedule: disabled`) ich nie ma, a regula pali by sie
         # wiecznie.
         expected |= {f"{tenant_uid_prefix}-{suffix}" for suffix in restore_suffixes}
+    if cluster_config["monitoring"].get("app_sql_probe") is not None:
+        expected |= {f"{tenant_uid_prefix}-{suffix}" for suffix in app_sql_suffixes}
     return expected, {f"isa-shared-{suffix}" for suffix in shared_suffixes}
 
 

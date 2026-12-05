@@ -1,0 +1,191 @@
+---
+# Explicit opt-in: configure monitoring.app_sql_probe in the cluster definition.
+# Use -e app_sql_probe_state=absent with the old definition before moving or retiring the source.
+- name: "F11 — zarządzaj sondą SQL ze źródła aplikacyjnego"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/secret_policy.yml
+    - vars/pmm_tls.yml
+  vars:
+    ansible_become: false
+    app_sql_probe: "{{ monitoring.app_sql_probe | default({}) }}"
+    app_sql_probe_host: "{{ app_sql_probe.host | default('') }}"
+    app_sql_probe_present: "{{ (app_sql_probe_state | default('present')) == 'present' }}"
+    app_sql_probe_cluster: "{{ monitoring.pmm.cluster_name }}"
+    app_sql_probe_name: "{{ app_sql_probe_cluster }}-app-sql-probe"
+    app_sql_probe_dir: "/etc/isa-app-sql-probe-{{ app_sql_probe_cluster }}"
+    app_sql_probe_unit: "isa-app-sql-probe-{{ app_sql_probe_cluster }}.service"
+    app_sql_probe_client: "{{ app_sql_probe.client_path | default('/usr/bin/mariadb') }}"
+    app_sql_probe_metrics_address: >-
+      {{ app_sql_probe.metrics_address
+         | default(hostvars[app_sql_probe_host].get('app_node_address', hostvars[app_sql_probe_host].get('ansible_host', ''))) }}
+    app_sql_probe_ca_ref: "{{ (proxysql.frontend_tls | default({})).ca_reference | default('') }}"
+    app_sql_probe_ca_file: >-
+      {{ app_sql_probe_ca_ref if app_sql_probe_ca_ref.startswith('/')
+         else (playbook_dir ~ '/../' ~ app_sql_probe_ca_ref) }}
+    app_sql_probe_password: "{{ lookup('ansible.builtin.env', 'APP_DB_PASSWORD') }}"
+    app_sql_probe_pmm_url: "{{ lookup('ansible.builtin.env', 'PMM_SERVER_URL') | default(monitoring.pmm.server_url, true) | regex_replace('/$', '') }}"
+  module_defaults:
+    ansible.builtin.uri:
+      ca_path: "{{ pmm_controller_ca_path | default(omit, true) }}"
+      url_username: "{{ lookup('ansible.builtin.env', 'PMM_ADMIN_USER') | default('admin', true) }}"
+      url_password: "{{ lookup('ansible.builtin.env', 'PMM_ADMIN_PASSWORD') }}"
+      force_basic_auth: true
+      validate_certs: "{{ monitoring.pmm.validate_certs | default(true) }}"
+      use_netrc: false
+      follow_redirects: none
+  pre_tasks:
+    - name: "Wymagaj źródła w grupie app lub synthetic i osobnego zakresu PMM"
+      ansible.builtin.assert:
+        that:
+          - (app_sql_probe_state | default('present')) in ['present', 'absent']
+          - app_sql_probe_host is match('^[A-Za-z0-9_.-]+$')
+          - app_sql_probe_host not in ['localhost', '127.0.0.1']
+          - app_sql_probe_host in (groups.get('app', []) + groups.get('synthetic', []))
+          - app_sql_probe_host not in (groups.get('galera', []) + groups.get('proxysql', []))
+          - app_sql_probe_cluster is match('^[A-Za-z0-9_-]+$')
+          - app_sql_probe_pmm_url is match('^https://')
+          - cluster.environment != 'production' or (monitoring.pmm.validate_certs | default(true) | bool)
+          - lookup('ansible.builtin.env', 'PMM_ADMIN_PASSWORD') | length >= isa_min_secret_length
+        fail_msg: "Zadeklaruj monitoring.app_sql_probe.host jako host app/synthetic; ustaw dane dostępowe PMM poza repozytorium."
+        quiet: true
+
+    - name: "Wymagaj deklaracji endpointu, CA frontendu i tożsamości właściwego backendu"
+      ansible.builtin.assert:
+        that:
+          - monitoring.enabled | default(true) | bool
+          - proxysql.app_user is defined and proxysql.app_user | length > 0
+          - proxysql.endpoint.address | length > 0
+          - proxysql.endpoint.port | int in range(1, 65536)
+          - app_sql_probe_ca_ref | length > 0
+          - app_sql_probe_ca_file is file
+          - galera.cluster_name | length > 0
+          - groups.get('galera', []) | length > 0
+          - app_sql_probe_metrics_address | length > 0
+          - app_sql_probe.metrics_port | int in range(1024, 65536)
+          - network.monitoring_cidrs | length > 0
+          - app_sql_probe_client is match('^/')
+        fail_msg: "Sonda wymaga włączonego PMM, endpointu ProxySQL z CA frontendu, konta aplikacyjnego najemcy oraz adresu/portu metryk osiągalnego z network.monitoring_cidrs."
+        quiet: true
+      when: app_sql_probe_present
+
+    - name: "Wymagaj hasła aplikacyjnego najemcy poza repozytorium"
+      ansible.builtin.assert:
+        that:
+          - app_sql_probe_password | length >= isa_min_secret_length
+          - app_sql_probe_password is not search('[\x00-\x1f\x7f]')
+      no_log: true
+      when: app_sql_probe_present
+
+  tasks:
+    - name: "Odczytaj PMM service inventory sondy"
+      ansible.builtin.uri:
+        url: "{{ app_sql_probe_pmm_url }}/v1/inventory/services"
+        return_content: true
+      register: app_sql_probe_services
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: "Odczytaj PMM node inventory sondy"
+      ansible.builtin.uri:
+        url: "{{ app_sql_probe_pmm_url }}/v1/inventory/nodes"
+        return_content: true
+      register: app_sql_probe_nodes
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: "Ustal rejestrację sondy po jej dokładnej nazwie"
+      ansible.builtin.set_fact:
+        app_sql_probe_old_service: >-
+          {{ app_sql_probe_services.json.external | default([])
+             | selectattr('service_name', 'equalto', app_sql_probe_name) | first | default({}) }}
+        app_sql_probe_old_node: >-
+          {{ app_sql_probe_nodes.json.remote | default([])
+             | selectattr('node_name', 'equalto', app_sql_probe_name) | first | default({}) }}
+
+    - name: "Odrzuć kolizję z rejestracją, która nie należy do sondy tego najemcy"
+      ansible.builtin.assert:
+        that:
+          - >-
+            not app_sql_probe_old_service or
+            (app_sql_probe_old_service.cluster == app_sql_probe_cluster and
+             app_sql_probe_old_service.group == 'app-sql-probe' and
+             app_sql_probe_old_node | length > 0 and app_sql_probe_old_service.node_id == app_sql_probe_old_node.node_id)
+          - >-
+            not app_sql_probe_old_node or
+            (app_sql_probe_old_node.get('custom_labels', {}).get('cluster') == app_sql_probe_cluster and
+             app_sql_probe_old_node.get('custom_labels', {}).get('isa_app_sql_target', '') | length > 0)
+        quiet: true
+
+    - name: "Zastosuj konfigurację wyłącznie na zadeklarowanym hoście źródłowym"
+      ansible.builtin.include_role:
+        name: app_sql_probe
+        apply:
+          delegate_to: "{{ app_sql_probe_host }}"
+          become: true
+          vars:
+            ansible_become: true
+            # The control play uses a local connection for PMM API calls only.
+            ansible_connection: "{{ hostvars[app_sql_probe_host].ansible_connection | default('ssh') }}"
+
+    - name: "Wyznacz docelową tożsamość endpointu metryk w PMM"
+      ansible.builtin.set_fact:
+        app_sql_probe_target: >-
+          {{ ([app_sql_probe_host, app_sql_probe_metrics_address, app_sql_probe.metrics_port | int,
+               cluster.environment] | to_json | hash('sha256')) if app_sql_probe_present else '' }}
+        app_sql_probe_rebuild: >-
+          {{ not app_sql_probe_present or not app_sql_probe_old_service or
+             app_sql_probe_old_node.get('custom_labels', {}).get('isa_app_sql_target') !=
+             ([app_sql_probe_host, app_sql_probe_metrics_address, app_sql_probe.metrics_port | int,
+               cluster.environment] | to_json | hash('sha256')) }}
+
+    - name: "Usuń poprzednią usługę sondy razem z jej eksporterem"
+      ansible.builtin.uri:
+        url: "{{ app_sql_probe_pmm_url }}/v1/management/services/{{ app_sql_probe_old_service.service_id }}"
+        method: DELETE
+        status_code: [200, 204, 404]
+      changed_when: true
+      when: app_sql_probe_old_service | length > 0 and app_sql_probe_rebuild
+      no_log: true
+
+    - name: "Usuń należący do sondy węzeł PMM po usunięciu usługi"
+      ansible.builtin.uri:
+        url: "{{ app_sql_probe_pmm_url }}/v1/inventory/nodes/{{ app_sql_probe_old_node.node_id }}"
+        method: DELETE
+        status_code: [200, 204, 404]
+      changed_when: true
+      when: app_sql_probe_old_node | length > 0 and app_sql_probe_rebuild
+      no_log: true
+
+    # PMM native external-serverless: /v1/management/services creates the remote
+    # node, external service and pull agent together (admin/commands/management/add_external_serverless.go).
+    - name: "Zarejestruj metryki sondy w PMM (PMM sprawdza osiągalność /metrics)"
+      ansible.builtin.uri:
+        url: "{{ app_sql_probe_pmm_url }}/v1/management/services"
+        method: POST
+        body_format: json
+        body:
+          external:
+            add_node:
+              node_type: NODE_TYPE_REMOTE_NODE
+              node_name: "{{ app_sql_probe_name }}"
+              custom_labels:
+                cluster: "{{ app_sql_probe_cluster }}"
+                isa_app_sql_target: "{{ app_sql_probe_target }}"
+            service_name: "{{ app_sql_probe_name }}"
+            address: "{{ app_sql_probe_metrics_address }}"
+            listen_port: "{{ app_sql_probe.metrics_port | int }}"
+            scheme: http
+            metrics_path: /metrics
+            environment: "{{ cluster.environment }}"
+            cluster: "{{ app_sql_probe_cluster }}"
+            group: app-sql-probe
+            metrics_mode: METRICS_MODE_PULL
+            skip_connection_check: false
+      changed_when: true
+      when: app_sql_probe_present and app_sql_probe_rebuild
+      no_log: true

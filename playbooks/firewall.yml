@@ -49,6 +49,12 @@
         + (network.administration_cidrs | product(['6032']) | list)
         + (network.monitoring_cidrs | product(['6070', '9100']) | list)
       }}
+    firewall_app_probe_rules: >-
+      {{
+        network.monitoring_cidrs
+        | product(network.get('app_sql_probe_ports', {}).get(inventory_hostname, []))
+        | list
+      }}
     # Porty z JEDNEGO zrodla (vars/infra_ingress.yml, T3-R4); zbiór identyczny
     # z wczesniejszym doslownym zapisem.
     firewall_infra_tcp_rules: >-
@@ -79,6 +85,14 @@
           - network.application_cidrs | length > 0
           - network.monitoring_cidrs | length > 0
         fail_msg: "Polityka firewalld wymaga niepustych CIDR administracji, bazy, aplikacji i monitoringu."
+
+    - name: "Wymagaj hostów grupy app dla portów sond deklarowanych przez platformę"
+      ansible.builtin.assert:
+        that:
+          - platform.name is defined and galera is not defined
+          - network.app_sql_probe_ports.keys() | list | difference(groups.get('app', [])) | length == 0
+        fail_msg: "network.app_sql_probe_ports należy do platformy i może wskazywać tylko jej hosty z grupy app."
+      when: network.app_sql_probe_ports is defined
 
   tasks:
     - name: "Zainstaluj firewalld"

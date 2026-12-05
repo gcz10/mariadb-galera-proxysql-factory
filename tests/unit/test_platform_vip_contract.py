@@ -100,6 +100,14 @@ class PlatformVipContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         client.chmod(0o755)
+        identity = workdir / "id"
+        identity.write_text("#!/bin/sh\nprintf '994\\n'\n", encoding="utf-8")
+        identity.chmod(0o755)
+        tcp = workdir / "tcp"
+        tcp.write_text(
+            "13: 00000000:1791 00000000:0000 0A 00000000:00000000 00:00000000 00000000 994 0 26288\n",
+            encoding="utf-8",
+        )
         install_timeout_shim(workdir)
         return subprocess.run(
             ["bash", str(GATE)],
@@ -107,6 +115,7 @@ class PlatformVipContractTests(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{workdir}:{os.environ['PATH']}",
                 "PROXYSQL_ADMIN_CNF": str(cnf),
+                "PROXYSQL_TCP_TABLE": str(tcp),
             },
             capture_output=True,
             text=True,

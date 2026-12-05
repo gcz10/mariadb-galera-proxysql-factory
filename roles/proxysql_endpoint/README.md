@@ -8,10 +8,13 @@ patrz `tests/validation/probe-role-contract.py`).
 - `templates/keepalived.conf.j2` — para VRRP dla VIP endpointu (priorytet,
   `keepalived_connect_any` przy SELinux, auth ≤8 znaków — polityka
   `KEEPALIVED_AUTH_PASS`).
-- `files/check_proxysql.sh` — backend-aware health-check: przez
-  `/etc/proxysql/admin-check.cnf` (0600, admin bez argv); **bez pliku kończy się
-  błędem** (fail-closed) — sonda TCP-open nie odróżnia pustej warstwy od
-  instancji ze wszystkimi backendami poza obsługą.
+- `files/check_proxysql.sh` — sprawdza wildcardowy nasłuch IPv4 należący
+  do użytkownika usługi ProxySQL. Nie skanuje deskryptorów innych procesów,
+  nie otwiera połączenia klienckiego i nie mierzy zajętości kolejki `accept`.
+  Następnie przez
+  `/etc/proxysql/admin-check.cnf` (0600, bez sekretu w argumentach) sprawdza
+  liczbę aktywnych grup i writerów `ONLINE`. Brak nasłuchu, poświadczeń
+  lub wiarygodnego wyniku SQL oznacza niezdrową instancję.
 
 ## Konsumenci
 
