@@ -44,7 +44,7 @@ ANSIBLE_PLAYBOOK = shutil.which("ansible-playbook")
 
 NOW = 1_800_000_000.0
 PROBE_STARTED = NOW - 120
-RESTORE_FRESHNESS = "isa_restore_test_last_success_unixtime"
+RESTORE_FRESHNESS = "restore_drill"
 SCHEDULED = "0 4 * * 0"
 DOCKER = "DISTRIBUTION_METHOD_DOCKER"
 
@@ -122,13 +122,14 @@ def state_reader(values):
         queried.append(name)
         if name not in values:
             return [], None
+        labels = {} if name == RESTORE_FRESHNESS else {
+            "node_name": BASE.FIRST_GALERA_NODE,
+            "logical_cluster": BASE.CLUSTER_CONFIG["cluster"]["name"],
+            "backend": BASE.CLUSTER_CONFIG["backup"]["destination"],
+        }
         series = [
             {
-                "metric": {
-                    "node_name": BASE.FIRST_GALERA_NODE,
-                    "logical_cluster": BASE.CLUSTER_CONFIG["cluster"]["name"],
-                    "backend": BASE.CLUSTER_CONFIG["backup"]["destination"],
-                },
+                "metric": labels,
                 "value": [NOW, str(values[name])],
             }
         ]
@@ -171,6 +172,18 @@ class RestorePredicateTests(unittest.TestCase):
 
 
 class ProbeLifecycleVerdictTests(unittest.TestCase):
+    def test_scheduled_drill_accepts_newer_automation_despite_old_ansible_result(self):
+        config = declaration(schedule=SCHEDULED)
+        values = healthy_values(restore_gate=1, restore_unixtime=NOW - 6 * 86400)
+        # PromQL `max` wybiera nowszy wynik; stara seria Ansible jest ignorowana.
+        values["isa_restore_test_last_success_unixtime"] = NOW - 20 * 86400
+        self.assertIn(
+            'galera_restore_last_success_unixtime',
+            BASE.state_metric_queries(config)[RESTORE_FRESHNESS],
+        )
+        failures, _ = verdict(config, values)
+        self.assertEqual(failures, [])
+
     def test_scheduled_drill_requires_fresh_restore_evidence(self):
         config = declaration(schedule=SCHEDULED)
         failures, _ = verdict(
@@ -297,16 +310,27 @@ class ProbeDeclarationWiringTests(unittest.TestCase):
     def test_production_declaration_queries_no_restore_freshness(self):
         probe = load_probe(declaration("production", schedule="disabled"))
         self.assertEqual(probe.ENVIRONMENT, "production")
-        self.assertNotIn(RESTORE_FRESHNESS, probe.ALL_STATE_METRICS)
+        self.assertNotIn(
+            RESTORE_FRESHNESS,
+            probe.state_metric_queries(declaration("production", schedule="disabled")),
+        )
         self.assertEqual(
             probe.EXPECTED_CONFIG_METRICS["isa_restore_test_monitoring_enabled"], 0
         )
-        self.assertIn("galera_backup_last_success_unixtime", probe.ALL_STATE_METRICS)
-        self.assertIn("isa_tls_cert_expiry_unixtime", probe.ALL_STATE_METRICS)
+        queries = probe.state_metric_queries(
+            declaration("production", schedule="disabled")
+        )
+        self.assertIn("galera_backup_last_success_unixtime", queries)
+        self.assertIn("isa_tls_cert_expiry_unixtime", queries)
 
     def test_scheduled_declaration_queries_restore_freshness(self):
         probe = load_probe(declaration("laboratory", schedule=SCHEDULED))
-        self.assertIn(RESTORE_FRESHNESS, probe.ALL_STATE_METRICS)
+        query = probe.state_metric_queries(
+            declaration("laboratory", schedule=SCHEDULED)
+        )[RESTORE_FRESHNESS]
+        for source in BASE.RESTORE_DRILL_METRICS:
+            self.assertIn(source, query)
+        self.assertNotIn("node_name", query)
         self.assertEqual(
             probe.EXPECTED_CONFIG_METRICS["isa_restore_test_monitoring_enabled"], 1
         )

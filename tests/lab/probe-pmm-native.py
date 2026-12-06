@@ -121,6 +121,12 @@ MONITORING_ENABLED = bool(CLUSTER_CONFIG.get("monitoring", {}).get("enabled", Tr
 ENVIRONMENT = (CLUSTER_CONFIG.get("cluster") or {}).get("environment", "")
 # Harmonogram tygodniowy + 1 dzien zapasu.
 RESTORE_DRILL_MAX_AGE_HOURS = 8 * 24
+# Oba źródła używane przez alert restore-drill-stale.
+RESTORE_DRILL_METRICS = (
+    "isa_restore_test_last_success_unixtime",
+    "galera_restore_last_success_unixtime",
+)
+RESTORE_DRILL_STATE = "restore_drill"
 
 
 def restore_drill_enabled(cluster_config):
@@ -144,7 +150,7 @@ def restore_drill_enabled(cluster_config):
 def lifecycle_expectations(cluster_config):
     """Metryki cyklu zycia wymagane od TEGO klastra.
 
-    Zwraca (bramki config -> wartosc, swiezosc drillu -> max wiek w godzinach,
+    Zwraca (bramki config -> wartosc, czy wymagac swiezosci drillu,
     metryki runnera backupu). Bramka `isa_restore_test_monitoring_enabled` jest
     publikowana zawsze i sonda wymaga jej DOKLADNEJ wartosci (0 przy drillu
     wylaczonym); sama swiezosc drillu jest wymagana tylko przy 1.
@@ -156,12 +162,6 @@ def lifecycle_expectations(cluster_config):
         "isa_restore_test_monitoring_enabled": 1 if restore_enabled else 0,
         "isa_tls_monitoring_enabled": 1 if tls_mode == "full" else 0,
     }
-    freshness_metrics = (
-        # metric name -> max acceptable age in hours
-        {"isa_restore_test_last_success_unixtime": RESTORE_DRILL_MAX_AGE_HOURS}
-        if restore_enabled
-        else {}
-    )
     backup_metrics = (
         [
             "galera_backup_last_success_unixtime",
@@ -173,22 +173,44 @@ def lifecycle_expectations(cluster_config):
         if backup_enabled
         else []
     )
-    return config_metrics, freshness_metrics, backup_metrics
+    return config_metrics, restore_enabled, backup_metrics
 
 
 # ISC-49 freshness unixtimes: non-zero + within an age window after F10 runs.
 BACKUP_FRESHNESS_SLA_HOURS = int(CLUSTER_CONFIG["backup"]["freshness_sla_hours"])
 (
     EXPECTED_CONFIG_METRICS,
-    EXPECTED_FRESHNESS_METRICS,
+    RESTORE_DRILL_REQUIRED,
     EXPECTED_GALERA_BACKUP_METRICS,
 ) = lifecycle_expectations(CLUSTER_CONFIG)
-ALL_STATE_METRICS = (
-    set(EXPECTED_CONFIG_METRICS)
-    | set(EXPECTED_FRESHNESS_METRICS)
-    | set(EXPECTED_GALERA_BACKUP_METRICS)
-    | {"isa_tls_cert_expiry_unixtime"}
-)
+
+
+def state_metric_queries(cluster_config):
+    """Zapytania instant dla metryk cyklu zycia TEGO klastra.
+
+    Swiezosc drillu jest JEDNYM zapytaniem po obu zrodlach. Automatyczny drill
+    publikuje `galera_restore_last_success_unixtime` (plik mostka, dowolny
+    wezel), a sciezka Ansible — `isa_restore_test_last_success_unixtime` na
+    `galera[0]`. Sprawdzanie tylko drugiego z nich ogloszalo przeterminowany
+    drill mimo swiezego wyniku automatycznego (zmierzone na Orionie
+    2026-12-06). `max` daje wspolny wynik takze wtedy, gdy jedno zrodlo nie
+    istnieje — dokladnie jak regula `restore-drill-stale`.
+    """
+    config_metrics, restore_enabled, backup_metrics = lifecycle_expectations(
+        cluster_config
+    )
+    cluster = cluster_config["monitoring"]["pmm"]["cluster_name"]
+    selector = f'cluster="{cluster}"'
+    queries = {
+        name: quote(f"{name}{{{selector}}}")
+        for name in (*config_metrics, *backup_metrics, "isa_tls_cert_expiry_unixtime")
+    }
+    if restore_enabled:
+        sources = "|".join(RESTORE_DRILL_METRICS)
+        queries[RESTORE_DRILL_STATE] = quote(
+            f'max({{__name__=~"{sources}",{selector}}})'
+        )
+    return queries
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Zrodlo regul ISC-47: definicje w vars + bramki w playbooku.
 ALERT_SOURCE_PATHS = (
@@ -389,7 +411,7 @@ def lifecycle_metric_failures(cluster_config, state_value, now, probe_started):
     backupu i metryka wygasania certyfikatu zostaja wymagane niezaleznie od
     harmonogramu drillu.
     """
-    expected_config, expected_freshness, expected_backup = lifecycle_expectations(
+    expected_config, restore_enabled, expected_backup = lifecycle_expectations(
         cluster_config
     )
     tls_mode = (cluster_config.get("tls") or {}).get("mode", "disabled")
@@ -407,17 +429,16 @@ def lifecycle_metric_failures(cluster_config, state_value, now, probe_started):
             failures,
         )
 
-    # ISC-49 freshness unixtimes — non-zero and within an age window.
-    for metric_name, max_age_hours in expected_freshness.items():
-        results, value = state_value(metric_name)
-        fresh = value and value > 0 and (now - value) <= max_age_hours * 3600
+    # ISC-49 freshness restore — najswiezszy wynik z DOWOLNEGO zrodla.
+    if restore_enabled:
+        results, value = state_value(RESTORE_DRILL_STATE)
+        fresh = value and value > 0 and (now - value) <= RESTORE_DRILL_MAX_AGE_HOURS * 3600
         check(
             len(results) == 1
-            and results[0]["metric"].get("node_name") == FIRST_GALERA_NODE
             and fresh
             and float(results[0]["value"][0]) >= probe_started,
-            f"stale or zero freshness metric {metric_name} "
-            f"(value={value}, max_age_hours={max_age_hours}): {results}",
+            f"stale or zero restore freshness metric {RESTORE_DRILL_STATE} "
+            f"(value={value}, max_age_hours={RESTORE_DRILL_MAX_AGE_HOURS}): {results}",
             failures,
         )
 
@@ -968,10 +989,7 @@ def main():
     galera_query = quote(
         f'mysql_global_status_wsrep_cluster_size{{service_name="{galera_service}"}}'
     )
-    state_queries = {
-        name: quote(f'{name}{{cluster="{CLUSTER}"}}')
-        for name in ALL_STATE_METRICS
-    }
+    state_queries = state_metric_queries(CLUSTER_CONFIG)
     # Nazwa metryki zalezy od zrodla: eksporter zewnetrzny odpytuje restapi ProxySQL
     # i emituje `proxysql_servers_table_version_total` z etykieta `external_group`,
     # natywny proxysql_exporter Percony — `proxysql_up` bez tej etykiety.
