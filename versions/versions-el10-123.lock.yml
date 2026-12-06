@@ -17,19 +17,18 @@ rocky_linux:
 
 mariadb:
   # Ta sama wersja upstream co w EL9; pakiety różnią się tylko sufiksem release.
-  version: "12.3.3"
+  version: "12.3.4"
   series: "12.3"
   type: "LTS"
   eol: "2029-06"
-  rpm_release: "1.el10"            # zweryfikowane w repodata 2026-10-20 (MariaDB-server-12.3.3-1.el10)
+  rpm_release: "1.el10"
   repo_setup_script: "https://downloads.mariadb.com/MariaDB/mariadb_repo_setup"
   # Pelna wersja z prefiksem: repozytorium serii trzyma tylko najnowsza latke,
   # wiec przypiecie do "12.3" nie jest przypieciem (patrz komentarz w versions.lock.yml).
-  repo_setup_args: "--mariadb-server-version=mariadb-12.3.3"
-  # Skrypt repo_setup jest OS-agnostyczny — ta sama suma co w lockfile EL9 (v2026-09-15, 44285B).
-  repo_setup_sha256: "b54c87edfe81b9837ef44a4a4f39383dd8df32776e6a18c0743a5d3ece044ac3"
+  repo_setup_args: "--mariadb-server-version=mariadb-12.3.4"
+  repo_setup_sha256: "8481e29c97100ed53465c0444e35eba044085dd7cea9c20f2484d12e73528d16"
   galera_provider: "galera-4"
-  galera_provider_version: "26.4.27"
+  galera_provider_version: "26.4.29"
   galera_provider_rpm_release: "1.el10"
   galera_provider_wsrep_api: 26
   mariadb_backup_package: "MariaDB-backup"
@@ -40,20 +39,11 @@ mariadb:
   client_package: "MariaDB-client"
   # PUŁAPKA: MariaDB mapuje Rocky na "rhel", a downloads.mariadb.com/.../rocky/10/ zwraca
   # marketingowy HTML z kodem 200 — to NIE jest dowód istnienia repo. Realny baseurl to
-  # https://dlm.mariadb.com/repo/mariadb-server/12.3.3/yum/rhel/10/x86_64 (repomd.xml, application/xml).
+  # https://dlm.mariadb.com/repo/mariadb-server/12.3.4/yum/rhel/10/x86_64 (repomd.xml, application/xml).
   # Sam mariadb_repo_setup składa tę ścieżkę poprawnie; pole jest tu jako ostrzeżenie dla operatora.
-  verified_baseurl: "https://dlm.mariadb.com/repo/mariadb-server/12.3.3/yum/rhel/10/x86_64"
-  # Zrodla pinow — zweryfikowane pobraniem 2026-08-15 (HTTP 200 + wzmianka
-  # o dokladnej wersji). Identyczne z lockfile EL9: pakiet rozni sie tylko
-  # sufiksem release, wydanie upstream jest to samo.
-  source: "https://mariadb.com/docs/release-notes/community-server/12.3/12.3.3.md"
-  # Release date 2026-08-24, EOL 2029-06-12 (endoflife.date/api/mariadb.json).
-  # Repodata /12.3.3/ odczytane 2026-10-20: MariaDB-server, MariaDB-server-galera,
-  # MariaDB-client, MariaDB-backup 12.3.3-1.el10 oraz galera-4 26.4.27-1.el10
-  # (to samo wydanie providera co w serii 11.4 i 11.8 -> wsrep API 26).
-  # NOWOSC 12.3: Galera przestaje byc zaleznoscia servera (MDEV-38744) - pakiet
-  # MariaDB-server-galera musi byc zainstalowany JAWNIE.
-  galera_provider_source: "https://github.com/codership/galera/releases/tag/release_26.4.27"
+  verified_baseurl: "https://dlm.mariadb.com/repo/mariadb-server/12.3.4/yum/rhel/10/x86_64"
+  source: "https://mariadb.com/docs/release-notes/community-server/12.3/12.3.4.md"
+  galera_provider_source: "https://mariadb.com/docs/release-notes/galera-cluster/26.4/26.4.29.md"
 
 proxysql:
   version: "3.0.11"

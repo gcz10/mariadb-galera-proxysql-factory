@@ -8,11 +8,7 @@
 # (11.4.13 → 12.3.3); pozostałe bloki co do wartości identyczne (piny EL9).
 # Od 11.4 nie ma tu regresji wsparcia: EOL 12.3 = 2029-06-12, 11.4 = 2029-05-29.
 #
-# Repodata `dlm.mariadb.com/repo/mariadb-server/12.3.3/yum/rhel/9/x86_64`
-# odczytane 2026-10-20: MariaDB-server, MariaDB-server-galera, MariaDB-client,
-# MariaDB-backup 12.3.3-1.el9 oraz galera-4 26.4.27-1.el9 (to samo wydanie
-# providera co w serii 11.4 i 11.8 → wsrep API 26 → rolling zgodny).
-# Na hoście: `x17app` ma MariaDB-client-12.3.3-1.el9 (2026-10-20).
+# Wersjonowane repodata EL9 zawierają MariaDB 12.3.4 i Galera 26.4.29.
 
 rocky_linux:
   major: 9
@@ -21,16 +17,16 @@ rocky_linux:
   major_eol: "2032-05-31"
 
 mariadb:
-  version: "12.3.3"
+  version: "12.3.4"
   series: "12.3"
   type: "LTS"
   eol: "2029-06"
-  rpm_release: "1.el9"           # zweryfikowane w repodata 2026-10-20: MariaDB-server-12.3.3-1.el9
+  rpm_release: "1.el9"
   repo_setup_script: "https://downloads.mariadb.com/MariaDB/mariadb_repo_setup"
-  repo_setup_args: "--mariadb-server-version=mariadb-12.3.3"
-  repo_setup_sha256: "b54c87edfe81b9837ef44a4a4f39383dd8df32776e6a18c0743a5d3ece044ac3"
+  repo_setup_args: "--mariadb-server-version=mariadb-12.3.4"
+  repo_setup_sha256: "8481e29c97100ed53465c0444e35eba044085dd7cea9c20f2484d12e73528d16"
   galera_provider: "galera-4"
-  galera_provider_version: "26.4.27"
+  galera_provider_version: "26.4.29"
   galera_provider_rpm_release: "1.el9"
   galera_provider_wsrep_api: 26
   mariadb_backup_package: "MariaDB-backup"
@@ -42,9 +38,9 @@ mariadb:
   server_galera_package: "MariaDB-server-galera"
   # Wersjonowany katalog serii — odporny na dryf aliasu (lekcja z pułapki
   # opisanej w versions.lock.yml:20-25; materializacja 2026-08-24).
-  verified_baseurl: "https://dlm.mariadb.com/repo/mariadb-server/12.3.3/yum/rhel/9/x86_64"
-  source: "https://mariadb.org/mariadb-server-12-3-11-8-11-4-and-10-11-q3-2026-maintenance-releases-and-goodbye-10-6/"
-  galera_provider_source: "https://github.com/codership/galera/releases/tag/release_26.4.27"
+  verified_baseurl: "https://dlm.mariadb.com/repo/mariadb-server/12.3.4/yum/rhel/9/x86_64"
+  source: "https://mariadb.com/docs/release-notes/community-server/12.3/12.3.4.md"
+  galera_provider_source: "https://mariadb.com/docs/release-notes/galera-cluster/26.4/26.4.29.md"
 
 proxysql:
   version: "3.0.13"
