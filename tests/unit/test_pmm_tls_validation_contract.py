@@ -22,7 +22,10 @@ COMMON = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(COMMON)
 
 
-class PmmTlsValidationContractTests(unittest.TestCase):
+class PmmTlsServerFixture:
+    """Mixin, nie TestCase: unittest discovery nie zbiera go jako pustej suity."""
+    """Ephemeral localhost certificate shared by the PMM probe and F15 tests."""
+
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
@@ -59,6 +62,8 @@ class PmmTlsValidationContractTests(unittest.TestCase):
         cls.server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         cls.server_context.load_cert_chain(cls.ca, private_key)
 
+
+class PmmTlsValidationContractTests(PmmTlsServerFixture, unittest.TestCase):
     def exchange(self, config, hostname="localhost"):
         """A finite socketpair handshake; no listener or live infrastructure."""
         client, server = socket.socketpair()

@@ -148,6 +148,9 @@ INVENTORY = {
             "ansible_become": False,
             "ansible_python_interpreter": sys.executable,
             "galera": {"nodes_expected": 3},
+            # Playbook czyta `cluster.name` do tożsamości operacji wznowienia.
+            # W produkcji przychodzi z `-e @clusters/<klaster>/cluster.yml`.
+            "cluster": {"name": "smoke-cluster"},
         },
         "children": {
             "proxysql": {"hosts": {"px1": None, "px2": None}},
@@ -225,6 +228,16 @@ def build_fixture(base):
     upgrade = play_named(source, "upgrade pakietów")
     undrain = play_named(source, "undrain węzła")
     undrain["environment"] = {"FAKE_MARIADB_HOST": "{{ inventory_hostname }}"}
+    # Undrain wymaga dowodu ukończonej migracji z play 2; smoke uruchamia ten
+    # play sam, więc dowód jest wstrzykiwany przed jego własnymi bramami.
+    undrain["tasks"] = [
+        {
+            "name": "SMOKE — dowód migracji z play 2",
+            "ansible.builtin.set_fact": {"upgrade_migrated": True},
+            "delegate_to": "{{ target_node }}",
+            "delegate_facts": True,
+        }
+    ] + undrain["tasks"]
     undrain_site = play_dir / "smoke_undrain.yml"
     undrain_site.write_text(yaml.safe_dump([undrain], sort_keys=False), encoding="utf-8")
 
@@ -243,11 +256,15 @@ def build_fixture(base):
         }
     ]
     drain["environment"] = {"FAKE_MARIADB_HOST": "{{ inventory_hostname }}"}
+    # Ciało upgrade'u zaczyna się od pierwszej mutacji po bramie zdrowia.
+    # Kotwica to BRAMA, nie konkretne zadanie za nią: kopia konfiguracji stoi
+    # teraz przed flush/stop, a opieranie się na nazwie pierwszego zadania
+    # ciała przenosiło granicę fixture'u razem z każdą zmianą playbooka.
     body_start = next(
         i
         for i, task in enumerate(upgrade["tasks"])
-        if "innodb_fast_shutdown" in str(task)
-    )
+        if "Brama zdrowia klastra przed dotknięciem węzła" in task.get("name", "")
+    ) + 1
     upgrade["tasks"] = upgrade["tasks"][:body_start] + [
         {
             "name": "SMOKE MARKER — ciało upgrade osiągnięte",

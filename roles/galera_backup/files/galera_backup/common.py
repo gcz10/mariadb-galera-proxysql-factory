@@ -114,6 +114,27 @@ class MetricsManager:
         atomic_write(self.metric_path, content, mode=0o644)
         restore_default_context(self.metric_path)
 
+    def record_outcome(self, event_mgr: EventManager, *, last_run_success: int, **measurements: Any) -> None:
+        """Metryka opisuje wynik, nie moze go zmienic ani przeslonic przyczyny porazki."""
+        try:
+            self.update(last_run_success=last_run_success, **measurements)
+        except Exception as exc:
+            # Redakcja przed serializacja: JSON moze zmienic zapis sekretu.
+            message = event_mgr.redactor.redact(str(exc))
+            try:
+                event_mgr.emit(
+                    "metrics.write_failure",
+                    {
+                        "error_code": "E_METRICS",
+                        "message": message,
+                        "metric_prefix": self.prefix,
+                        "last_run_success": last_run_success,
+                    },
+                )
+            except Exception:
+                # Ten sam pelny dysk moze uniemozliwic tez zapis zdarzenia.
+                pass
+
     def discard(self) -> None:
         """Zabierz plik metryki tego klastra z TEGO wezla.
 
@@ -309,6 +330,24 @@ def _guarded_state_write(event_mgr: EventManager, write: Any) -> None:
                 {
                     "error_code": "E_STATE",
                     "message": f"zapis stanu nie powiodl sie: {state_exc}",
+                },
+            )
+        except Exception:
+            pass
+
+
+def report_outcome_event(event_mgr: EventManager, event_type: str, data: dict[str, Any]) -> None:
+    """Zapisz zdarzenie wyniku bez zamieniania przebiegu w porazke sinka."""
+    try:
+        event_mgr.emit(event_type, data)
+    except Exception as event_exc:
+        try:
+            event_mgr.emit(
+                "event.write_failure",
+                {
+                    "error_code": "E_EVENT",
+                    "failed_event": event_type,
+                    "message": str(event_exc),
                 },
             )
         except Exception:

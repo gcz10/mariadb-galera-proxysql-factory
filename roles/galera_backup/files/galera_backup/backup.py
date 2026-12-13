@@ -33,6 +33,7 @@ from .common import (
     get_storage_backend,
     last_success_unixtime,
     publish_drill_freshness,
+    report_outcome_event,
     record_state_failure,
     record_state_locked,
     restore_default_context,
@@ -442,16 +443,19 @@ def run_retention(
             dedicated.preflight()
             backend = dedicated
         deleted = backend.prune(datetime.now(timezone.utc), cfg.retention_days)
-        event_mgr.emit("retention.success", {"deleted": int(deleted or 0)})
+        report_outcome_event(
+            event_mgr, "retention.success", {"deleted": int(deleted or 0)}
+        )
         success = True
     except BackupError as exc:
-        event_mgr.emit(
+        report_outcome_event(
+            event_mgr,
             "retention.failure",
             {"error_code": exc.code, "message": exc.public_message},
         )
     except Exception as exc:
-        event_mgr.emit(
-            "retention.failure", {"error_code": "E_STORAGE", "message": str(exc)}
+        report_outcome_event(
+            event_mgr, "retention.failure", {"error_code": "E_STORAGE", "message": str(exc)}
         )
     finally:
         if dedicated is not None:
@@ -474,8 +478,10 @@ def run_retention(
                 )
                 restore_default_context(path)
             except Exception as exc:
-                event_mgr.emit(
-                    "retention.metrics_failure", {"error_code": "E_METRICS", "message": str(exc)}
+                report_outcome_event(
+                    event_mgr,
+                    "retention.metrics_failure",
+                    {"error_code": "E_METRICS", "message": str(exc)},
                 )
 
 
@@ -543,7 +549,8 @@ def run_backup(
         # drugim `E_STATE`, wiec przy rownoczesnym uszkodzeniu stanu nie
         # powstawala ani metryka porazki, ani zdarzenie o blokadzie.
         record_state_locked(state_mgr, event_mgr, "backup", now_ts)
-        metrics_mgr.update(
+        metrics_mgr.record_outcome(
+            event_mgr,
             last_success_unixtime=last_success_unixtime(state_mgr),
             last_failure_unixtime=now_ts,
             last_run_success=0,
@@ -559,7 +566,7 @@ def run_backup(
     old_term = signal.signal(signal.SIGTERM, _sig_handler)
     old_int = signal.signal(signal.SIGINT, _sig_handler)
     try:
-        state_mgr.read()
+        last_failure = state_mgr.read().get("last_failure") or {}
         curr_host = socket.gethostname().split(".")[0]
 
         # Cron stoi na kazdym wezle Galery, ale backup w danym przebiegu robi
@@ -817,11 +824,16 @@ def run_backup(
         # BEFORE retention. A prune failure (e.g. one corrupt metadata.json)
         # must not downgrade a verified, published backup to failed.
         duration = time.time() - start_time
-        state_mgr.update_success("backup", int(time.time()), artifact=backup_name)
+        success_time = int(time.time())
+        state_mgr.update_success("backup", success_time, artifact=backup_name)
         event_mgr.emit("state.success", {"backup_name": backup_name, "duration_seconds": duration, "size_bytes": enc_size})
-        metrics_mgr.update(
-            last_success_unixtime=int(time.time()),
-            last_failure_unixtime=state_mgr.read().get("last_failure", {}).get("unixtime", 0) if state_mgr.read().get("last_failure") else 0,
+        last_failure_unixtime = (
+            last_failure.get("unixtime", 0) if isinstance(last_failure, dict) else 0
+        )
+        metrics_mgr.record_outcome(
+            event_mgr,
+            last_success_unixtime=success_time,
+            last_failure_unixtime=last_failure_unixtime,
             last_run_success=1,
             last_size_bytes=enc_size,
             last_duration_seconds=duration,
@@ -886,17 +898,20 @@ def run_backup(
                     size_bytes=drill_size,
                 )
             else:
-                event_mgr.emit(
+                report_outcome_event(
+                    event_mgr,
                     "drill_freshness.skipped",
                     {"reason": "no_confirmed_backend_marker"},
                 )
         except BackupError as drill_exc:
-            event_mgr.emit(
+            report_outcome_event(
+                event_mgr,
                 "drill_freshness.failure",
                 {"error_code": drill_exc.code, "message": drill_exc.public_message},
             )
         except Exception as drill_exc:
-            event_mgr.emit(
+            report_outcome_event(
+                event_mgr,
                 "drill_freshness.failure",
                 {"error_code": "E_STORAGE", "message": str(drill_exc)},
             )
@@ -928,32 +943,19 @@ def run_backup(
 
         err_code = failure.code if isinstance(failure, BackupError) else "E_STORAGE"
         err_msg = failure.public_message if isinstance(failure, BackupError) else str(failure)
-        # JEDNA sciezka obslugi porazki. Wczesniej `E_STATE` mial wlasna galaz,
-        # ktora (a) ponownie czytala ten sam nieczytelny plik i tym samym bledem
-        # zastępowala oryginalna diagnostyke, oraz (b) nie miala zabezpieczenia
-        # zapisu metryki — wiec przy uszkodzonym `state.json` dashboard zostawal
-        # z zeszlonocnym `last_run_success=1`, mimo ze przebieg sie nie udal.
-        # Zapis stanu jest tu sankiem (`record_state_failure`), a metryka ponizej
-        # jest OBOWIAZKOWA i chroniona wlasnym `except`.
-        event_mgr.emit("state.failure", {"error_code": err_code, "error_message": redactor.redact(err_msg)})
-        record_state_failure(state_mgr, event_mgr, "backup", int(time.time()), err_code, redactor.redact(err_msg))
-
-        last_succ_time = last_success_unixtime(state_mgr)
-        try:
-            metrics_mgr.update(
-                last_success_unixtime=last_succ_time,
-                last_failure_unixtime=int(time.time()),
-                last_run_success=0,
-                last_size_bytes=0,
-                last_duration_seconds=duration,
-            )
-        except Exception as metrics_exc:
-            # A metric write failure (e.g. restorecon E_METRICS) must not replace
-            # the real diagnostic: record it and re-raise the ORIGINAL failure.
-            event_mgr.emit(
-                "metrics.write_failure",
-                {"error_code": "E_METRICS", "message": str(metrics_exc)},
-            )
+        # Awaria zapisu stanu nie moze zablokowac metryki porazki.
+        message = redactor.redact(err_msg)
+        report_outcome_event(
+            event_mgr, "state.failure", {"error_code": err_code, "error_message": message}
+        )
+        record_state_failure(state_mgr, event_mgr, "backup", int(time.time()), err_code, message)
+        metrics_mgr.record_outcome(
+            event_mgr,
+            last_success_unixtime=last_success_unixtime(state_mgr),
+            last_failure_unixtime=int(time.time()),
+            last_run_success=0,
+            last_duration_seconds=duration,
+        )
         if failure is exc:
             raise
         raise failure

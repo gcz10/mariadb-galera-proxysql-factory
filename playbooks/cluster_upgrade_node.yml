@@ -71,10 +71,73 @@
           {{ ((ansible_facts.packages | default({}))[lock.mariadb.server_package]
               | default([{'version': 'brak'}]))[0].version }}
 
+    - name: "Sprawdź, czy inny węzeł nie czeka na dokończenie upgrade"
+      ansible.builtin.stat:
+        path: /root/isa-upgrade.json
+        get_checksum: false
+      register: upgrade_marker
+
+    - name: "Wymagaj pełnej grupy Galera i co najwyżej jednej rozpoczętej operacji"
+      ansible.builtin.assert:
+        that:
+          - target_node in groups['galera']
+          - ansible_play_hosts_all | sort == groups['galera'] | sort
+          - groups['galera'] | length == galera.nodes_expected | int
+          - groups['galera'] | length > 1
+          - not upgrade_marker.stat.exists or (inventory_hostname == target_node and upgrade_marker.stat.isreg)
+        fail_msg: "Upgrade zablokowany przed drainem: niepełna grupa albo niedokończona operacja na {{ inventory_hostname }}."
+
+    - name: "Odczytaj zapisany etap na węźle docelowym"
+      ansible.builtin.slurp:
+        src: /root/isa-upgrade.json
+      register: upgrade_saved
+      when: upgrade_marker.stat.exists
+
+    - name: "Powiąż operację z węzłem, źródłem i kompletem pinów docelowych"
+      ansible.builtin.set_fact:
+        upgrade_operation:
+          cluster: "{{ cluster.name }}"
+          node: "{{ inventory_hostname }}"
+          address: "{{ galera_node_address }}"
+          source: "{{ old_mariadb_version }}"
+          target: "{{ lock.mariadb.version }}"
+          pins: "{{ lock.mariadb | to_json(sort_keys=true) | hash('sha256') }}"
+          gcache: "{{ upgrade_gcache_size | default((mariadb_tuning | default({})).gcache_size | default('512M', true)) }}"
+        upgrade_checkpoint: "{{ (upgrade_saved.content | b64decode | from_json) if upgrade_marker.stat.exists else {} }}"
+        upgrade_cross_family: "{{ old_mariadb_version.split('.')[0] != lock.mariadb.version.split('.')[0] }}"
+      when: inventory_hostname == target_node
+
+    - name: "Sprawdź nienaruszalność kopii konfiguracji przed wznowieniem"
+      ansible.builtin.stat:
+        path: /root/server.cnf.preupgrade
+        checksum_algorithm: sha256
+      register: upgrade_snapshot
+      when: upgrade_marker.stat.exists
+
+    - name: "Rozróżnij zatrzymany węzeł od węzła po starcie"
+      ansible.builtin.command: systemctl is-active mariadb  # noqa: command-instead-of-module
+      register: upgrade_service
+      changed_when: false
+      failed_when: >-
+        not ((upgrade_service.rc == 0 and upgrade_service.stdout == 'active') or
+             (upgrade_service.rc in [3, 4] and upgrade_service.stdout in ['inactive', 'activating', 'failed']))
+      when: upgrade_marker.stat.exists
+
     - name: "Odczytaj konfigurację repozytorium MariaDB na węźle docelowym"
       ansible.builtin.slurp:
         src: "{{ upgrade_repo_file }}"
       register: upgrade_repo
+      when: inventory_hostname == target_node
+
+    - name: "Rozpoznaj stan repo oraz etap odtworzony z dziennika"
+      vars:
+        main_sections: >-
+          {{ upgrade_repo.content | b64decode | regex_findall('(?m)^\[mariadb-main\]\s*\n([^\[]*)') }}
+      ansible.builtin.set_fact:
+        upgrade_repo_versions: >-
+          {{ main_sections | join('\n') | regex_findall('(?m)^\s*baseurl\s*=\s*\S+/repo/mariadb-server/([^/]+)/') }}
+        upgrade_ready: "{{ upgrade_marker.stat.exists and upgrade_checkpoint.phase == 'ready' }}"
+        upgrade_offline: "{{ upgrade_marker.stat.exists and upgrade_service.stdout in ['inactive', 'failed'] }}"
       when: inventory_hostname == target_node
 
     - name: "Krok musi być legalnym hopem rolling, a klaster bez trzeciej serii"
@@ -89,24 +152,47 @@
         node_series: >-
           {{ node_installed.values() | list
              | map('regex_replace', '^(\d+\.\d+)\..*$', '\1') | unique | list }}
-        repo_text: "{{ ((hostvars[target_node].upgrade_repo | default({})).content | default('')) | b64decode }}"
+        original: "{{ upgrade_installed_version == old_mariadb_version and upgrade_repo_versions == [old_mariadb_version] }}"
       ansible.builtin.assert:
         that:
-          - "'brak' not in (node_installed.values() | list)"
-          - node_installed[target_node] == old_mariadb_version
+          - old_mariadb_version is match('^[0-9]+[.][0-9]+[.][0-9]+$')
           - old_mariadb_version is version(lock.mariadb.version, '<')
           - new_series == old_series or (mariadb_lts_next[old_series] | default('')) == new_series
-          - node_series | difference([old_series, new_series]) | length == 0
-          - ('/repo/mariadb-server/' ~ old_mariadb_version ~ '/') in repo_text
+          - node_series | difference([old_series, new_series, 'brak']) | length == 0
+          - "'brak' not in (groups['galera'] | difference([target_node]) | map('extract', node_installed) | list)"
+          - >-
+            not upgrade_marker.stat.exists or
+            (upgrade_checkpoint.operation == upgrade_operation and
+             upgrade_checkpoint.phase in ['install', 'ready'] and
+             upgrade_snapshot.stat.isreg | default(false) and
+             upgrade_checkpoint.sha256 == upgrade_snapshot.stat.checksum)
+          - upgrade_marker.stat.exists or original
+          - not upgrade_ready or (upgrade_installed_version == lock.mariadb.version and upgrade_repo_versions == [lock.mariadb.version])
+          - >-
+            not upgrade_marker.stat.exists or upgrade_ready or
+            (original and upgrade_service.stdout in ['active', 'inactive']) or
+            (upgrade_service.stdout == 'inactive' and upgrade_repo_versions == [lock.mariadb.version] and
+             (upgrade_installed_version in [old_mariadb_version, lock.mariadb.version] or
+              (upgrade_cross_family and upgrade_installed_version == 'brak')))
         fail_msg: >-
-          Upgrade {{ target_node }} zablokowany przed drainem. Zainstalowane {{ lock.mariadb.server_package }}:
-          {{ node_installed }}; podano old_mariadb_version={{ old_mariadb_version }}; cel z lockfile'a
-          {{ lock.mariadb.version }}. Wymagane: pakiet na każdym węźle, wersja węzła = podanej, cel nowszy,
-          krok w obrębie serii albo o jeden LTS ({{ old_series }} -> {{ mariadb_lts_next[old_series] | default('brak następnika') }}),
-          w klastrze wyłącznie serie {{ old_series }} i {{ new_series }}, repo węzła na
-          /repo/mariadb-server/{{ old_mariadb_version }}/. Ścieżkę etapów podaje `make cluster-upgrade-plan`.
-        success_msg: "{{ old_mariadb_version }} -> {{ lock.mariadb.version }} na {{ target_node }}: legalny krok rolling."
-      run_once: true
+          Upgrade {{ target_node }} zablokowany przed drainem. RPM: {{ node_installed }};
+          repo mariadb-main: {{ upgrade_repo_versions }}; oczekiwany krok {{ old_mariadb_version }} → {{ lock.mariadb.version }}.
+          Sprawdź ścieżkę LTS, stan usługi, dziennik /root/isa-upgrade.json i kopię server.cnf.
+          Bez zgodnego dziennika wymagane są źródłowy RPM i repo.
+      when: inventory_hostname == target_node
+
+    - name: "Wznowienie bez działającego serwera wymaga zdrowego Primary na wszystkich pozostałych węzłach"
+      ansible.builtin.include_tasks: tasks/assert_galera_healthy.yml
+      vars:
+        expected_size: "{{ galera.nodes_expected | int - 1 }}"
+      when:
+        - inventory_hostname != target_node
+        - hostvars[target_node].upgrade_offline
+
+    - name: "Potwierdź przejście strażnika przed drainem"
+      ansible.builtin.set_fact:
+        upgrade_path_checked: true
+      when: inventory_hostname == target_node
 
 # === Play 1: Drain węzła w ProxySQL (OFFLINE_SOFT + dowód opróżnienia) ===
 # WSZYSTKIE węzły grupy proxysql (jak f13_remove_node/cluster_deregister),
@@ -139,6 +225,12 @@
       - -N
       - -B
   tasks:
+    - name: "Bez strażnika ścieżki i kompletu proxy nie rozpoczynaj drain"
+      ansible.builtin.assert:
+        that:
+          - hostvars[target_node].upgrade_path_checked | default(false)
+          - ansible_play_hosts_all | sort == groups['proxysql'] | sort
+
     - name: "Tożsamość admina ProxySQL musi istnieć (fail-closed zamiast błędu połączenia)"
       ansible.builtin.stat:
         path: /etc/proxysql/admin-check.cnf
@@ -250,8 +342,7 @@
     # Rozmiar gcache na czas i po upgrade. Domyslnie DEKLARACJA najemcy, zeby
     # upgrade nie zmienial po cichu rozmiaru ustalonego przez operatora.
     # Wieksze okno IST na czas migracji: `-e upgrade_gcache_size=2G`.
-    upgrade_gcache_size: >-
-      {{ (mariadb_tuning | default({})).gcache_size | default('512M', true) }}
+    upgrade_gcache_size: "{{ upgrade_operation.gcache }}"
   vars_files:
     - vars/secret_policy.yml
   tasks:
@@ -263,34 +354,20 @@
         fail_msg: "Brak potwierdzonego drain {{ target_node }} na {{ item }} — stop MariaDB zabroniony."
       loop: "{{ groups['proxysql'] | default(['__missing_proxysql__'], true) }}"
 
-    - name: "Zaladuj lockfile klastra do namespace lock"
-      ansible.builtin.include_vars:
-        file: "../{{ (versions | default({})).lock_file | default('versions/versions.lock.yml') }}"
-        name: lock
-
     - name: "Brama zdrowia klastra przed dotknięciem węzła (ISC-55)"
       ansible.builtin.include_tasks: tasks/assert_galera_healthy.yml
+      when: not upgrade_offline and not upgrade_ready
 
-    - name: "Czysty flush i stop MariaDB (runbook §5b)"
-      ansible.builtin.command:
-        argv:
-          - mariadb
-          - -u
-          - root
-          - -e
-          - "SET GLOBAL innodb_fast_shutdown=0;"
-      changed_when: true
-
-    - name: "Zatrzymaj usługę mariadb"
-      ansible.builtin.systemd:
-        name: mariadb
-        state: stopped
-
-    - name: "Swap repo mariadb-server na serię docelową"
-      ansible.builtin.replace:
-        path: /etc/yum.repos.d/mariadb.repo
-        regexp: "/repo/mariadb-server/{{ old_mariadb_version }}/"
-        replace: "/repo/mariadb-server/{{ lock.mariadb.version }}/"
+    - name: "Przygotuj konfigurację przed stopem; nigdy nie nadpisuj kopii przy wznowieniu"
+      ansible.builtin.copy:
+        src: /etc/my.cnf.d/server.cnf
+        dest: /root/server.cnf.preupgrade
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      diff: false
+      when: not upgrade_marker.stat.exists
 
     # ZMIENIONE 2026-09-09: bylo `replace: "gcache.size=2G"` na sztywno, z
     # dowodem grepujacym te sama stala. Upgrade po cichu uchylal wiec decyzje
@@ -301,13 +378,15 @@
     # `-e upgrade_gcache_size=2G`.
     - name: "Wymus gcache z deklaracji najemcy (okno IST, warunek #2 planu F12)"
       ansible.builtin.replace:
-        path: /etc/my.cnf.d/server.cnf
+        path: /root/server.cnf.preupgrade
         # Wartość OGRANICZONA do ';', cudzysłowów i końca linii. Stare
         # [^ \t\n]+ zjadało całą resztę listy opcji (gcache.page_size,
         # socket.dynamic, socket.ssl_*) — między opcjami wsrep_provider_options
         # nie ma spacji, więc każda podmiana rozmiaru wycinała TLS z configu.
         regexp: "gcache\\.size=[^;\"'\\n]+"
         replace: "gcache.size={{ upgrade_gcache_size }}"
+      diff: false
+      when: not upgrade_marker.stat.exists
 
     - name: "Dowód podmiany gcache (replace przy braku dopasowania przechodzi cicho)"
       ansible.builtin.command:
@@ -315,8 +394,47 @@
           - grep
           - -q
           - "gcache\\.size={{ upgrade_gcache_size }}"
-          - /etc/my.cnf.d/server.cnf
+          - /root/server.cnf.preupgrade
       changed_when: false
+
+    - name: "Wylicz sumę konfiguracji docelowej"
+      ansible.builtin.stat:
+        path: /root/server.cnf.preupgrade
+        checksum_algorithm: sha256
+      register: upgrade_config
+
+    - name: "Zablokuj zmianę kopii w czasie drain"
+      ansible.builtin.assert:
+        that:
+          - not upgrade_marker.stat.exists or upgrade_config.stat.checksum == upgrade_checkpoint.sha256
+
+    - name: "Czysty flush przed zatrzymaniem źródłowego serwera"
+      ansible.builtin.command:
+        argv: [mariadb, -u, root, -e, "SET GLOBAL innodb_fast_shutdown=0;"]
+      changed_when: true
+      when: not upgrade_offline and not upgrade_ready
+
+    - name: "Przed stopem utrwal tożsamość operacji i sumę kopii na węźle"
+      ansible.builtin.copy:
+        dest: /root/isa-upgrade.json
+        content: "{{ {'operation': upgrade_operation, 'sha256': upgrade_config.stat.checksum, 'phase': 'install'} | to_json }}"
+        mode: "0600"
+      when: not upgrade_marker.stat.exists
+
+    - name: "Zatrzymaj usługę mariadb"
+      ansible.builtin.systemd:
+        name: mariadb
+        state: stopped
+      when: not upgrade_offline and not upgrade_ready
+
+    - name: "Swap repo mariadb-server na serię docelową"
+      ansible.builtin.replace:
+        path: /etc/yum.repos.d/mariadb.repo
+        regexp: "/repo/mariadb-server/{{ old_mariadb_version | regex_escape }}/"
+        replace: "/repo/mariadb-server/{{ lock.mariadb.version }}/"
+      register: upgrade_swap
+      failed_when: upgrade_swap is failed or not upgrade_swap.changed
+      when: upgrade_repo_versions == [old_mariadb_version]
 
     - name: "Odśwież metadata repozytorium MariaDB"
       ansible.builtin.command:
@@ -327,6 +445,7 @@
           - --disablerepo=*
           - --enablerepo=mariadb-main
       changed_when: false
+      when: not upgrade_ready
 
     # PRZEJSCIE MIEDZY RODZINAMI (11.x -> 12.x) NIE IDZIE PRZEZ `dnf upgrade`.
     # Scriptlet pakietu odmawia wprost: "Upgrading directly from MariaDB or
@@ -343,16 +462,6 @@
     # `wsrep_cluster_size 0` i pusta nazwa providera, czyli POZA klastrem.
     # Dlatego kopia przed wymiana i przywrocenie po niej; rpm zostawia wprawdzie
     # `.rpmsave`, ale opieranie sie na jego nazewnictwie jest krucha umowa.
-    - name: "Wymiana rodziny: zachowaj konfiguracje najemcy przed usunieciem pakietu"
-      ansible.builtin.copy:
-        src: /etc/my.cnf.d/server.cnf
-        dest: /root/server.cnf.preupgrade
-        remote_src: true
-        owner: root
-        group: root
-        mode: "0600"
-      when: (old_mariadb_version | split('.'))[0] != (lock.mariadb.version | split('.'))[0]
-
     - name: "Wymiana rodziny: usun stary pakiet serwera (tylko gdy zmienia sie major)"
       ansible.builtin.dnf:
         name:
@@ -360,7 +469,7 @@
           - "MariaDB-server-compat"
         state: absent
         autoremove: false
-      when: (old_mariadb_version | split('.'))[0] != (lock.mariadb.version | split('.'))[0]
+      when: upgrade_cross_family and upgrade_installed_version == old_mariadb_version
 
     # MariaDB 12.3 wydzielilo wsparcie Galery z `MariaDB-server` do OSOBNEGO
     # pakietu `MariaDB-server-galera` — bez niego jednostka systemd startuje
@@ -378,6 +487,7 @@
         disablerepo: "*"
         enablerepo: "mariadb-main"
         allow_downgrade: false
+      when: not upgrade_ready
 
     - name: "Instaluj pakiet Galery serwera (osobny pakiet dopiero od 12.3, wiec warunkowo)"
       ansible.builtin.dnf:
@@ -387,9 +497,9 @@
         disablerepo: "*"
         enablerepo: "mariadb-main"
         allow_downgrade: false
-      when: (lock.mariadb.server_galera_package | default('')) | length > 0
+      when: not upgrade_ready and (lock.mariadb.server_galera_package | default('')) | length > 0
 
-    - name: "Wymiana rodziny: przywroc konfiguracje najemcy po instalacji"
+    - name: "Przywróć konfigurację najemcy po instalacji"
       ansible.builtin.copy:
         src: /root/server.cnf.preupgrade
         dest: /etc/my.cnf.d/server.cnf
@@ -397,7 +507,18 @@
         owner: root
         group: mysql
         mode: "0640"
-      when: (old_mariadb_version | split('.'))[0] != (lock.mariadb.version | split('.'))[0]
+      diff: false
+      when: not upgrade_ready
+
+    - name: "Odczytaj sumę konfiguracji przed startem"
+      ansible.builtin.stat:
+        path: /etc/my.cnf.d/server.cnf
+        checksum_algorithm: sha256
+      register: upgrade_live_config
+
+    - name: "Wymagaj konfiguracji zgodnej z kopią również przy wznowieniu po starcie"
+      ansible.builtin.assert:
+        that: upgrade_live_config.stat.checksum == upgrade_config.stat.checksum
 
     - name: "Dowod: przywrocona konfiguracja ma providera wsrep"
       ansible.builtin.command:
@@ -407,12 +528,19 @@
           - "^wsrep_provider *= *[^ ]+"
           - /etc/my.cnf.d/server.cnf
       changed_when: false
-      when: (old_mariadb_version | split('.'))[0] != (lock.mariadb.version | split('.'))[0]
 
     # Nowy pakiet może nieść nowe źródło polityki SELinux; moduł przebudowujemy
     # przed startem węzła (ładowany tylko przy różnicy sum).
     - name: "SELinux - polityka MariaDB Galera z nowego pakietu"
       ansible.builtin.include_tasks: tasks/mariadb_selinux_policy.yml
+      when: not upgrade_ready
+
+    - name: "Zapisz gotowość do startu; odtąd nie wymieniaj ponownie pakietów"
+      ansible.builtin.copy:
+        dest: /root/isa-upgrade.json
+        content: "{{ {'operation': upgrade_operation, 'sha256': upgrade_config.stat.checksum, 'phase': 'ready'} | to_json }}"
+        mode: "0600"
+      when: not upgrade_ready
 
     # Przy TimeoutStartSec=infinity dopiero poniższa sonda ogranicza oczekiwanie.
     - name: "Zleć start MariaDB bez blokowania"
@@ -437,6 +565,16 @@
       delay: 5
       changed_when: false
 
+    - name: "Wymagaj pełnego Primary przed migracją tabel"
+      ansible.builtin.include_tasks: tasks/assert_galera_healthy.yml
+
+    - name: "Sprawdź wersję uruchomionego serwera przed migracją i undrain"
+      ansible.builtin.command:
+        argv: [mariadb, -u, root, -N, -B, -e, "SELECT @@version"]
+      register: version_after
+      changed_when: false
+      failed_when: version_after.rc != 0 or version_after.stdout.split('-')[0] != lock.mariadb.version
+
     - name: "MariaDB-upgrade tabel systemowych (--skip-write-binlog, runbook §5b)"
       ansible.builtin.command:
         argv:
@@ -444,6 +582,13 @@
           - --skip-write-binlog
       register: mupgrade
       changed_when: "'Phase' in mupgrade.stdout and mupgrade.rc == 0"
+
+    - name: "Brama zdrowia po migracji, przed undrain"
+      ansible.builtin.include_tasks: tasks/assert_galera_healthy.yml
+
+    - name: "Zezwól na undrain tylko po udanej migracji"
+      ansible.builtin.set_fact:
+        upgrade_migrated: true
 
 
 # === Play 3: Undrain w ProxySQL (ONLINE) ===
@@ -472,6 +617,10 @@
       - -N
       - -B
   tasks:
+    - name: "Nie przywracaj ruchu po pominiętej lub nieukończonej migracji"
+      ansible.builtin.assert:
+        that: hostvars[target_node].upgrade_migrated | default(false)
+
     - name: "Tożsamość admina ProxySQL musi istnieć (fail-closed zamiast błędu połączenia)"
       ansible.builtin.stat:
         path: /etc/proxysql/admin-check.cnf
@@ -552,6 +701,10 @@
           u non-writera jest normalny; tu brakuje ONLINE albo został OFFLINE —
           sprawdź monitor galera i konfigurację hostgroup.
 
+    - name: "Potwierdź przywrócenie ruchu na tej instancji"
+      ansible.builtin.set_fact:
+        upgrade_undrained: true
+
 
 # === Play 4: Weryfikacja po upgrade na wskazanym węźle ===
 - name: "F12-node — weryfikacja po upgrade na wskazanym węźle"
@@ -559,29 +712,15 @@
   become: true
   gather_facts: false
   tasks:
-    - name: "Zaladuj lockfile klastra do namespace lock"
-      ansible.builtin.include_vars:
-        file: "../{{ (versions | default({})).lock_file | default('versions/versions.lock.yml') }}"
-        name: lock
-
     - name: "Brama zdrowia klastra po upgrade (ISC-55)"
       ansible.builtin.include_tasks: tasks/assert_galera_healthy.yml
 
-    - name: "Wersja po upgrade = wersja z lockfile"
-      ansible.builtin.command:
-        argv:
-          - mariadb
-          - -u
-          - root
-          - -N
-          - -B
-          - -e
-          - "SELECT @@version"
-      register: version_after
-      changed_when: false
-
-    - name: "Assert wersji docelowej"
+    - name: "Wymagaj zakończenia undrain na każdym proxy"
       ansible.builtin.assert:
-        that:
-          - "lock.mariadb.version in version_after.stdout"
-        fail_msg: "Węzeł {{ inventory_hostname }} raportuje {{ version_after.stdout | trim }} zamiast {{ lock.mariadb.version }}"
+        that: hostvars[item].upgrade_undrained | default(false)
+      loop: "{{ groups['proxysql'] }}"
+
+    - name: "Zamknij dziennik dopiero po przywróceniu ruchu i pełnej weryfikacji"
+      ansible.builtin.file:
+        path: /root/isa-upgrade.json
+        state: absent

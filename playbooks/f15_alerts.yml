@@ -25,6 +25,7 @@
   module_defaults:
     ansible.builtin.uri:
       ca_path: "{{ pmm_controller_ca_path | default(omit, true) }}"
+      follow_redirects: none
   vars:
     ansible_become: false
     pmm_api_url: "{{ lookup('ansible.builtin.env', 'PMM_SERVER_URL') | default(monitoring.pmm.server_url, true) | regex_replace('/$', '') }}"
@@ -113,6 +114,21 @@
                + (f15_cluster_rules | selectattr('requires_app_sql_probe', 'defined') | list
                   if monitoring.app_sql_probe is defined else [])) }}
   pre_tasks:
+    # HTTPS musi byc sprawdzony na EFEKTYWNYM adresie (env albo deklaracja),
+    # przed jakimkolwiek zadaniem uri — takze przed Basic Auth. Bez tego nadpisanie
+    # srodowiskowe, albo definicja platformy z HTTP, wyslalo dane admina nieszyfrowanie.
+    # `follow_redirects: none` w module_defaults zamyka drugi kanal wycieku:
+    # przekierowanie nie odtworzy pozadania z poświadczeniami pod innym origin.
+    - name: "Wymagaj szyfrowanego adresu PMM"
+      ansible.builtin.assert:
+        that:
+          - pmm_api_url is match('^https://')
+        # Nie interpolujemy efektywnego URL-a: przy blednej konfiguracji moze
+        # zawierac userinfo (https://user:pass@host), ktore nie moze trafic do logu.
+        fail_msg: >-
+          PMM_SERVER_URL (albo monitoring.pmm.server_url) musi uzywac https://.
+          Nie wysylaj danych dostepowych PMM przez HTTP.
+
     - name: "Wymagaj PMM_ADMIN_PASSWORD i adresu alertów"
       ansible.builtin.assert:
         that:
@@ -191,9 +207,10 @@
       register: f15_existing_rules
       no_log: true
 
-    - name: "Ustal zestaw UID istniejących reguł"
+    - name: "Zindeksuj istniejące reguły po UID"
       ansible.builtin.set_fact:
-        f15_existing_uids: "{{ f15_existing_rules.json | map(attribute='uid') | list }}"
+        f15_existing_by_uid: "{{ dict(f15_existing_rules.json | map(attribute='uid') | zip(f15_existing_rules.json)) }}"
+      no_log: true
 
     # audit#14: usuń stare reguły bez namespace'u (jednorazowa migracja UID → isa-<cluster>-*)
     - name: "Usuń legacy reguły alertów (UID bez namespace'u cluster)"
@@ -205,25 +222,20 @@
         force_basic_auth: true
         validate_certs: "{{ pmm_validate_certs }}"
         status_code: [200, 202, 204, 404]   # Grafana provisioning DELETE zwraca 204
+      register: f15_deleted_legacy_rule
+      changed_when: f15_deleted_legacy_rule.status != 404
       loop:
         - "isa-galera-node-loss"
         - "isa-galera-quorum-loss"
         - "isa-galera-not-synced"
         - "isa-backup-stale"
-      when: "item in f15_existing_uids"
+      when: "item in f15_existing_by_uid"
       no_log: true
 
-    # === Provisioning reguł (idempotentne: PUT jeśli istnieje, POST jeśli brak) ===
-    - name: "Utwórz/aktualizuj reguły alertów ISC-47"
-      ansible.builtin.uri:
-        url: "{{ pmm_api_url }}/graph/api/v1/provisioning/alert-rules{{ '' if item.uid not in f15_existing_uids else '/' ~ item.uid }}"
-        method: "{{ 'POST' if item.uid not in f15_existing_uids else 'PUT' }}"
-        url_username: "{{ pmm_admin_user }}"
-        url_password: "{{ pmm_admin_password }}"
-        force_basic_auth: true
-        validate_certs: "{{ pmm_validate_certs }}"
-        body_format: json
-        body:
+    - name: "Utwórz brakujące lub zaktualizuj zmienione reguły ISC-47"
+      vars:
+        f15_current_rule: "{{ f15_existing_by_uid.get(item.uid, {}) }}"
+        f15_desired_rule:
           uid: "{{ item.uid }}"
           orgID: 1
           folderUID: "{{ f15_effective_folder }}"
@@ -234,8 +246,12 @@
           noDataState: "{{ item.noDataState | default('Alerting') }}"
           execErrState: "Error"
           isPaused: false
+          keep_firing_for: "0s"
+          notification_settings: null
+          record: null
           data:
             - refId: "A"
+              queryType: ""
               relativeTimeRange: {from: 600, to: 0}
               datasourceUid: "{{ f15_effective_ds }}"
               model:
@@ -243,6 +259,9 @@
                 instant: true
                 refId: "A"
                 editorMode: "code"
+                # Domyślne pola modelu zwracane przez Grafanę po zapisie.
+                intervalMs: 1000
+                maxDataPoints: 43200
           annotations:
             summary: "{{ item.summary }}"
           labels:
@@ -250,8 +269,23 @@
             cluster: "{{ cluster_label }}"
             severity: "{{ item.severity }}"
             isc: "ISC-47"
+      ansible.builtin.uri:
+        url: "{{ pmm_api_url }}/graph/api/v1/provisioning/alert-rules{{ '/' ~ item.uid if f15_current_rule else '' }}"
+        method: "{{ 'PUT' if f15_current_rule else 'POST' }}"
+        url_username: "{{ pmm_admin_user }}"
+        url_password: "{{ pmm_admin_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ pmm_validate_certs }}"
+        body_format: json
+        body: "{{ f15_desired_rule }}"
         status_code: [200, 201, 202]
       loop: "{{ f15_effective_rules }}"
+      # Pomijamy pola nadane przez serwer (np. id, updated, provenance),
+      # ale listę zapytań oraz mapy etykiet i adnotacji porównujemy w całości.
+      when: >-
+        (f15_current_rule | dict2items | selectattr('key', 'in', f15_desired_rule) | items2dict)
+        != f15_desired_rule
+      changed_when: true
       no_log: true
 
     # Rekoncyliacja: skasuj reguly ZARZADZANE przez ten zakres, ktorych juz nie
@@ -286,6 +320,8 @@
         force_basic_auth: true
         validate_certs: "{{ pmm_validate_certs }}"
         status_code: [200, 202, 204, 404]
+      register: f15_deleted_orphan_rule
+      changed_when: f15_deleted_orphan_rule.status != 404
       loop: >-
         {{ f15_rules_after.json
            | selectattr('labels', 'defined')

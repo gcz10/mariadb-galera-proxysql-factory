@@ -20,6 +20,7 @@ sprawdzenia, ze reguly faktycznie zalozone w PMM sa tymi, ktorych oczekuje
 sonda, i ze przejscie na wylaczony drill kasuje osierocona regule.
 """
 
+import base64
 import copy
 import importlib.util
 import json
@@ -41,6 +42,10 @@ PROBE = REPO / "tests" / "lab" / "probe-pmm-native.py"
 F15 = REPO / "playbooks" / "f15_alerts.yml"
 EXAMPLE = REPO / "clusters" / "example-cluster"
 ANSIBLE_PLAYBOOK = shutil.which("ansible-playbook")
+
+# Jak w pozostalych kontraktach uruchamianych przez `unittest discover -s
+# tests/unit`: wspolny fixture PEM/TLS z testu walidacji PMM.
+from test_pmm_tls_validation_contract import PmmTlsServerFixture
 
 NOW = 1_800_000_000.0
 PROBE_STARTED = NOW - 120
@@ -562,8 +567,11 @@ class FakeGrafana:
     RULES = "/graph/api/v1/provisioning/alert-rules"
     CONTACTS = "/graph/api/v1/provisioning/contact-points"
     POLICIES = "/graph/api/v1/provisioning/policies"
+    PASSWORD = "fake-admin-secret-0001"
+    AUTH = "Basic " + base64.b64encode(f"admin:{PASSWORD}".encode()).decode()
 
-    def __init__(self):
+    def __init__(self, server_context=None):
+        self.redirect_to = None
         self.lock = threading.Lock()
         self.rules = {}
         self.folders = []
@@ -579,9 +587,13 @@ class FakeGrafana:
             def serve(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length)) if length else None
-                status, payload = owner.handle(self.command, self.path, body)
+                status, payload = owner.handle(
+                    self.command, self.path, body, self.headers.get("Authorization")
+                )
                 data = b"" if payload is None else json.dumps(payload).encode()
                 self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", owner.redirect_to)
                 if payload is not None:
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -591,16 +603,24 @@ class FakeGrafana:
             do_GET = do_POST = do_PUT = do_DELETE = serve
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        if server_context is None:
+            self.url = f"http://127.0.0.1:{self.server.server_port}"
+        else:
+            self.server.socket = server_context.wrap_socket(self.server.socket, server_side=True)
+            self.url = f"https://localhost:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stop(self):
         self.server.shutdown()
         self.server.server_close()
 
-    def handle(self, method, path, body):
+    def handle(self, method, path, body, authorization):
         with self.lock:
             self.requests.append((method, path))
+            if authorization != self.AUTH:
+                return 401, None
+            if self.redirect_to:
+                return 302, None
             if path == "/graph/api/folders":
                 if method == "GET":
                     return 200, self.folders
@@ -636,7 +656,8 @@ class FakeGrafana:
         return 404, {"message": f"unhandled {method} {path}"}
 
 
-class F15RestoreRuleReconciliationTests(unittest.TestCase):
+@unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+class F15RestoreRuleReconciliationTests(PmmTlsServerFixture, unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="f15-restore-gate-"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
@@ -647,10 +668,11 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
         # The local Grafana server has no shared ProxySQL inventory.
         shutil.copy(F15, self.root)
         (self.root / "vars").symlink_to(F15.parent / "vars", target_is_directory=True)
-        self.grafana = FakeGrafana()
+        self.grafana = FakeGrafana(self.server_context)
         self.addCleanup(self.grafana.stop)
 
-    def run_f15(self, config):
+    def run_f15(self, config, *, override=None):
+        config["monitoring"]["pmm"].setdefault("ca_reference", str(self.ca))
         cluster_file = self.root / "cluster.yml"
         cluster_file.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
         env = dict(os.environ)
@@ -660,9 +682,9 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
                 "ANSIBLE_LOCAL_TEMP": str(self.root / "ansible-tmp"),
                 "ANSIBLE_CONFIG": str(self.root / "ansible.cfg"),
                 "HOME": str(self.root),
-                "PMM_SERVER_URL": self.grafana.url,
+                "PMM_SERVER_URL": self.grafana.url if override is None else override,
                 "PMM_ADMIN_USER": "admin",
-                "PMM_ADMIN_PASSWORD": "fake-admin-secret-0001",
+                "PMM_ADMIN_PASSWORD": self.grafana.PASSWORD,
                 "NO_PROXY": "127.0.0.1,localhost",
                 "no_proxy": "127.0.0.1,localhost",
             }
@@ -698,7 +720,54 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
     def diagnostics(self, result):
         return f"{result.stdout}\n{result.stderr}\nrequests={self.grafana.requests}"
 
-    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_http_declaration_and_override_fail_before_any_request(self):
+        http = FakeGrafana()
+        self.addCleanup(http.stop)
+        for scope in ("cluster", "platform"):
+            for source in ("declaration", "override"):
+                with self.subTest(scope=scope, source=source):
+                    config = declaration()
+                    if scope == "platform":
+                        config = {"platform": {"name": "shared"}, "monitoring": config["monitoring"]}
+                    pmm = config["monitoring"]["pmm"]
+                    pmm["validate_certs"] = False
+                    pmm["server_url"] = http.url if source == "declaration" else self.grafana.url
+                    result = self.run_f15(config, override=http.url if source == "override" else "")
+                    self.assertEqual(http.requests, [])
+                    self.assertEqual(self.grafana.requests, [])
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("https://", result.stdout, self.diagnostics(result))
+
+    def test_http_failure_does_not_echo_url_with_userinfo(self):
+        leak_user = "f15-url-user"
+        leak_password = "f15-url-password-should-not-leak"
+        override = f"http://{leak_user}:{leak_password}@127.0.0.1:1"
+        result = self.run_f15(declaration(), override=override)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("https://", result.stdout, self.diagnostics(result))
+        self.assertNotIn(leak_user, result.stdout)
+        self.assertNotIn(leak_password, result.stdout)
+        self.assertNotIn(override, result.stdout)
+        self.assertEqual(self.grafana.requests, [])
+
+    def test_https_redirect_cannot_forward_basic_auth_to_http(self):
+        http = FakeGrafana()
+        self.addCleanup(http.stop)
+        self.grafana.redirect_to = http.url + "/graph/api/folders"
+        config = declaration()
+        config["monitoring"]["pmm"]["server_url"] = self.grafana.url
+        result = self.run_f15(config, override="")
+        self.assertEqual(self.grafana.requests, [("GET", "/graph/api/folders")], self.diagnostics(result))
+        self.assertEqual(http.requests, [])
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_untrusted_https_server_receives_no_credentials(self):
+        config = declaration()
+        config["monitoring"]["pmm"].update(validate_certs=True, ca_reference="")
+        result = self.run_f15(config)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.grafana.requests, [])
+
     def test_cutover_removes_only_ineligible_managed_drill_and_retention_rules(self):
         scheduled = declaration("laboratory", schedule=SCHEDULED)
         scheduled["backup"]["destination"] = "s3"
@@ -753,6 +822,28 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
         self.assertIn(BASE.alert_uid_prefixes(label)[0] + "-backup-stale", self.grafana.rules)
         for uid in foreign:
             self.assertIn(uid, self.grafana.rules, "f15 skasowal regule spoza swojego zakresu")
+
+    def test_only_one_changed_rule_is_written_despite_server_metadata(self):
+        config = declaration("laboratory", schedule=SCHEDULED)
+        first = self.run_f15(config)
+        self.assertEqual(first.returncode, 0, self.diagnostics(first))
+        label = config["monitoring"]["pmm"]["cluster_name"]
+        uid = BASE.alert_uid_prefixes(label)[0] + "-quorum-loss"
+        desired_expr = self.grafana.rules[uid]["data"][0]["model"]["expr"]
+        for rule_id, rule in enumerate(self.grafana.rules.values(), 1):
+            rule.update(id=rule_id, provenance="api", updated="2026-01-01T00:00:00Z")
+        self.grafana.rules[uid]["data"][0]["model"]["expr"] = "vector(0)"
+        self.grafana.requests.clear()
+
+        second = self.run_f15(config)
+        self.assertEqual(second.returncode, 0, self.diagnostics(second))
+        writes = [
+            (method, path) for method, path in self.grafana.requests
+            if method != "GET" and path.startswith(FakeGrafana.RULES)
+        ]
+        self.assertEqual(writes, [("PUT", f"{FakeGrafana.RULES}/{uid}")])
+        self.assertEqual(self.grafana.rules[uid]["data"][0]["model"]["expr"], desired_expr)
+        self.assertRegex(second.stdout, r"localhost\s*:\s*ok=\d+\s+changed=1\b")
 
 
 if __name__ == "__main__":

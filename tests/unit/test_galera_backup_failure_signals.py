@@ -15,7 +15,13 @@ Dwa defekty zmierzone 2026-09-14, oba w sciezce bledu runnera:
    stojacy za odczytem — nigdy nie dochodzil do skutku. Dashboard zostawal
    z zeszlonocnym `last_run_success=1` mimo nieudanego przebiegu.
 
-Oba testy przechodza PRAWDZIWA sciezke `run_backup` (nie kopie logiki): atrapy
+3. Po opublikowaniu kopii i zapisaniu `state.success` awaria metryki wchodzila
+   w glowny handler i zamieniala sukces w porazke — zatrzymujac retencje.
+   To samo dotyczylo metryki po zweryfikowanym drillu. Metryka jest raportem
+   o wyniku, nie warunkiem wyniku: dostaje osobne zdarzenie, a prawdziwe
+   bledy publikacji, stanu i odtwarzania nadal koncza sie pierwotnym bledem.
+
+Testy przechodza PRAWDZIWE sciezki `run_backup` i `run_restore`: atrapy
 obejmuja wylacznie I/O na zewnatrz procesu.
 """
 
@@ -30,7 +36,7 @@ from unittest.mock import MagicMock, patch
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "roles" / "galera_backup" / "files"))
 
-from galera_backup import backup, pipeline  # noqa: E402
+from galera_backup import backup, common, pipeline, restore, state  # noqa: E402
 
 GALERA_VARS = {
     "wsrep_local_state_comment": "Synced",
@@ -126,6 +132,195 @@ def _stub_backend():
         unixtime=1,
     )
     return backend
+
+
+class MetricWriteFailureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fixture = _Fixture(Path(tmp.name).resolve())
+        mount = self.fixture.td / "storage"
+        self.storage = mount / "probe-r10"
+        self.config = json.loads(self.fixture.config_path.read_text())
+        self.config["backend"] = {"type": "filesystem", "mount_point": str(mount)}
+        self.fixture.config_path.write_text(json.dumps(self.config))
+        mount_info = patch.object(pipeline.FilesystemBackend, "_get_mount_info", return_value={"target": str(mount)})
+        mount_info.start()
+        self.addCleanup(mount_info.stop)
+
+    def _backup(self):
+        def physical_backup(work_dir, *_args):
+            raw = work_dir / "raw"
+            raw.mkdir()
+            (raw / "ibdata1").write_bytes(b"fixture data")
+            return "uuid", "42", self.config["mariadb_version"]
+
+        with (
+            patch.object(backup, "elect_backup_donor", return_value=self.config["node_system_address"]),
+            patch.object(backup, "assert_scheduler_is_not_writer"),
+            patch.object(backup, "query_galera_vars", return_value=GALERA_VARS),
+            patch.object(backup, "perform_physical_backup", side_effect=physical_backup),
+        ):
+            self.fixture.run()
+
+    def _restore(self):
+        self.config["local_role"] = "restore"
+        self.fixture.config_path.write_text(json.dumps(self.config))
+        (self.fixture.td / "mysql.sock").touch()
+        with (
+            patch("socket.gethostname", return_value="restore-host"),
+            patch.object(restore.os, "geteuid", return_value=1000),
+            patch.object(restore.CommandRunner, "run", return_value=(0, "", "")),
+            patch.object(restore.subprocess, "Popen"),
+            patch.object(restore, "stop_standalone_server"),
+            patch.object(restore, "verify_restored_database", return_value=(1, 2, 3)),
+        ):
+            restore.run_restore(self.fixture.config_path, self.fixture.secrets_path, "probe-r10", confirm=True)
+
+    def _events(self):
+        return [json.loads(line) for line in (self.fixture.cluster_dir / "events.jsonl").read_text().splitlines()]
+
+    def _assert_success(self, command, event):
+        result = json.loads((self.fixture.cluster_dir / "state.json").read_text())
+        self.assertEqual(result["last_run"]["status"], "success")
+        self.assertEqual(result["last_success"]["command"], command)
+        self.assertIsNone(result["last_failure"])
+        events = self._events()
+        names = [entry["event"] for entry in events]
+        self.assertLess(names.index(event), names.index("metrics.write_failure"))
+        self.assertNotIn("state.failure", names)
+        self.assertNotIn("state.restore_failure", names)
+        diagnostic, = [entry for entry in events if entry["event"] == "metrics.write_failure"]
+        self.assertEqual(diagnostic["error_code"], "E_METRICS")
+        self.assertEqual(diagnostic["last_run_success"], 1)
+        self.assertIn("denied", diagnostic["message"])
+        self.assertNotIn("enc_key_probe", diagnostic["message"])
+        self.assertEqual(list((self.fixture.td / "staging").iterdir()), [])
+        return result["last_success"]
+
+    def test_backup_metric_failure_preserves_publication_and_retention(self):
+        problem = pipeline.BackupError("E_METRICS", "restorecon denied enc_key_probe")
+        with patch.object(common, "restore_default_context", side_effect=problem):
+            self._backup()
+
+        success = self._assert_success("backup", "state.success")
+        self.assertTrue((self.storage / success["artifact"] / "backup.tar.enc").is_file())
+        self.assertRegex(self.fixture.metric_file.read_text(), r"galera_backup_last_run_success\{[^}]*\} 1")
+        names = [entry["event"] for entry in self._events()]
+        self.assertLess(names.index("metrics.write_failure"), names.index("retention.success"))
+        self.assertIn("drill_freshness.skipped", names)
+
+    def test_restore_metric_failure_preserves_drill_evidence(self):
+        self._backup()
+        with patch.object(common, "atomic_write", side_effect=OSError("write denied enc_key_probe")):
+            self._restore()
+
+        success = self._assert_success("restore", "state.restore_success")
+        marker = json.loads((self.storage / "drill-state.json").read_text())
+        self.assertEqual(marker["last_success_unixtime"], success["unixtime"])
+        self.assertEqual(marker["rows_verified"], 3)
+        for field in ("backup_name", "rows_verified", "size_bytes", "duration_seconds"):
+            self.assertEqual(marker[field], success["artifact"][field])
+
+    def test_unwritable_metric_diagnostic_does_not_block_retention(self):
+        emit = backup.EventManager.emit
+
+        def fail_metric_event(manager, event, data):
+            if event == "metrics.write_failure":
+                raise OSError("event log full")
+            emit(manager, event, data)
+
+        with (
+            patch.object(common, "atomic_write", side_effect=OSError("metric disk full")),
+            patch.object(backup.EventManager, "emit", fail_metric_event),
+        ):
+            self._backup()
+
+        self.assertIn("retention.success", [entry["event"] for entry in self._events()])
+        self.assertEqual(list((self.fixture.td / "staging").iterdir()), [])
+
+    def test_metric_failure_does_not_replace_publication_error(self):
+        problem = pipeline.BackupError("E_STORAGE", "publication rejected")
+        with (
+            patch.object(pipeline.FilesystemBackend, "publish", side_effect=problem),
+            patch.object(common, "atomic_write", side_effect=OSError("write denied enc_key_probe")),
+            self.assertRaises(pipeline.BackupError) as caught,
+        ):
+            self._backup()
+
+        self.assertIs(caught.exception, problem)
+        result = json.loads((self.fixture.cluster_dir / "state.json").read_text())
+        self.assertEqual(result["last_run"]["status"], "failed")
+        self.assertEqual(result["last_failure"]["error_message"], "publication rejected")
+        self.assertIsNone(result["last_success"])
+        diagnostic = self._events()[-1]
+        self.assertEqual(diagnostic["event"], "metrics.write_failure")
+        self.assertEqual(diagnostic["last_run_success"], 0)
+        self.assertNotIn("enc_key_probe", diagnostic["message"])
+
+    def _broken_failure_event_sink(self):
+        emit = backup.EventManager.emit
+
+        def failed_sink(manager, event_type, data):
+            if event_type in ("state.failure", "state.restore_failure"):
+                raise OSError("event sink full")
+            return emit(manager, event_type, data)
+
+        return patch.object(backup.EventManager, "emit", failed_sink)
+
+    def _assert_original_failure(self, run, problem, failed_event):
+        with self.assertRaises(OSError) as caught:
+            run()
+
+        self.assertIs(caught.exception, problem)
+        result = json.loads((self.fixture.cluster_dir / "state.json").read_text())
+        self.assertEqual(result["last_run"]["status"], "failed")
+        self.assertEqual(result["last_failure"]["error_message"], "original diagnosis")
+        fallback, = [
+            entry for entry in self._events() if entry["event"] == "event.write_failure"
+        ]
+        self.assertEqual(fallback["failed_event"], failed_event)
+
+    def test_backup_event_sink_failure_preserves_failure_diagnostic(self):
+        problem = OSError("original diagnosis")
+        with (
+            patch.object(backup, "get_storage_backend", side_effect=problem),
+            self._broken_failure_event_sink(),
+        ):
+            self._assert_original_failure(self._backup, problem, "state.failure")
+
+    def test_restore_event_sink_failure_preserves_failure_diagnostic(self):
+        problem = OSError("original diagnosis")
+        with (
+            patch.object(restore, "get_storage_backend", side_effect=problem),
+            self._broken_failure_event_sink(),
+        ):
+            self._assert_original_failure(self._restore, problem, "state.restore_failure")
+
+    def _assert_state_failure(self, run):
+        problem = OSError("success state unavailable")
+
+        with (
+            # Dotyczy zarowno zapisu sukcesu, jak i pozniejszego zapisu porazki.
+            patch.object(state, "atomic_write", side_effect=[problem, OSError("failure state unavailable")]),
+            patch.object(common, "atomic_write", side_effect=OSError("metrics unavailable")),
+            self._broken_failure_event_sink(),
+            self.assertRaises(OSError) as caught,
+        ):
+            run()
+        self.assertIs(caught.exception, problem)
+        names = [entry["event"] for entry in self._events()]
+        self.assertIn("event.write_failure", names)
+        self.assertIn("state.write_failure", names)
+        self.assertIn("metrics.write_failure", names)
+
+    def test_backup_state_commit_failure_is_fatal_even_if_reporting_fails(self):
+        self._assert_state_failure(self._backup)
+        self.assertFalse((self.fixture.cluster_dir / "state.json").exists())
+
+    def test_restore_state_commit_failure_is_fatal_even_if_reporting_fails(self):
+        self._backup()
+        self._assert_state_failure(self._restore)
 
 
 class DesyncAlwaysClearedTests(unittest.TestCase):

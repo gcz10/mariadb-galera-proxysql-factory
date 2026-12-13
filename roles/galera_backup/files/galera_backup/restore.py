@@ -27,6 +27,9 @@ from .common import (
     _finalize_success_cleanup,
     _record_pre_lock_failure,
     get_storage_backend,
+    last_success_unixtime,
+    record_state_failure,
+    report_outcome_event,
     set_module_redactor,
 )
 from .config import load_run_config, load_secrets
@@ -411,7 +414,8 @@ def run_restore(
             event_name = "state.restore_success"
         event_mgr.emit(event_name, measurement)
         if backup_name is None:
-            metrics_mgr.update(
+            metrics_mgr.record_outcome(
+                event_mgr,
                 last_success_unixtime=drill_unixtime,
                 last_run_success=1,
                 last_size_bytes=drill_size_bytes,
@@ -446,7 +450,8 @@ def run_restore(
             err_msg = str(failure)
 
         if backup_name is not None:
-            event_mgr.emit(
+            report_outcome_event(
+                event_mgr,
                 "restore.selected_failure",
                 {"backup_name": backup_name, "error_code": err_code, "error_message": redactor.redact(err_msg)},
             )
@@ -454,33 +459,18 @@ def run_restore(
                 raise
             raise failure
 
-        if err_code == "E_STATE":
-            event_mgr.emit(
-                "state.restore_failure",
-                {"error_code": err_code, "error_message": redactor.redact(err_msg)},
-            )
-            if failure is exc:
-                raise
-            raise failure
-
-        state_mgr.update_failure("restore", int(time.time()), err_code, redactor.redact(err_msg))
-        event_mgr.emit("state.restore_failure", {"error_code": err_code, "error_message": redactor.redact(err_msg)})
-        last_succ = state_mgr.read().get("last_success", {})
-        last_succ_time = last_succ.get("unixtime", 0) if last_succ else 0
-        try:
-            metrics_mgr.update(
-                last_success_unixtime=last_succ_time,
-                last_failure_unixtime=int(time.time()),
-                last_run_success=0,
-                last_duration_seconds=time.monotonic() - start_time,
-            )
-        except Exception as metrics_exc:
-            # A metric write failure must not replace the real diagnostic:
-            # record it and re-raise the ORIGINAL failure below.
-            event_mgr.emit(
-                "metrics.write_failure",
-                {"error_code": "E_METRICS", "message": str(metrics_exc)},
-            )
+        message = redactor.redact(err_msg)
+        report_outcome_event(
+            event_mgr, "state.restore_failure", {"error_code": err_code, "error_message": message}
+        )
+        record_state_failure(state_mgr, event_mgr, "restore", int(time.time()), err_code, message)
+        metrics_mgr.record_outcome(
+            event_mgr,
+            last_success_unixtime=last_success_unixtime(state_mgr),
+            last_failure_unixtime=int(time.time()),
+            last_run_success=0,
+            last_duration_seconds=time.monotonic() - start_time,
+        )
         if failure is exc:
             raise
         raise failure

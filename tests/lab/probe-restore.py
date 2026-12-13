@@ -84,7 +84,10 @@ def main():
             f"ISC-36 — state cluster {state.get('cluster')!r} != {CLUSTER_NAME!r}"
         )
 
-    last_run = state.get("last_run", {})
+    last_run = state.get("last_run")
+    if not isinstance(last_run, dict):
+        failures.append("ISC-36 — missing or invalid last_run record")
+        return finish(failures, undetermined, "")
     if last_run.get("command") != "restore":
         failures.append(
             f"ISC-36 — last run command={last_run.get('command')!r} "
@@ -96,7 +99,10 @@ def main():
             "(expected success)"
         )
 
-    last_success = state.get("last_success", {})
+    last_success = state.get("last_success")
+    if not isinstance(last_success, dict):
+        failures.append("ISC-36/37 — missing or invalid last_success record; no verified restore drill")
+        return finish(failures, undetermined, "")
     if last_success.get("command") != "restore":
         failures.append(
             f"ISC-36 — last success command={last_success.get('command')!r} "

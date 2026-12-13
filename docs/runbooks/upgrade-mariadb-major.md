@@ -112,6 +112,26 @@ ostatni**.
 > pozostać odłączona od węzła — sprawdź stan obu instancji przed ponowieniem.
 > Zmiana `gcache.size` zachowuje pozostałe opcje providera, w tym ścieżki TLS.
 
+### Wznowienie przerwanego `cluster-upgrade-node`
+
+Ponów **to samo polecenie**, z pierwotnym `old_mariadb_version`, węzłem,
+lockfile'em i rozmiarem gcache. Nie podawaj wersji częściowo zainstalowanego
+pakietu. Nie rozpoczynaj kolejnego węzła.
+
+Przed zatrzymaniem serwera playbook zapisuje na węźle `/root/isa-upgrade.json`
+i przygotowaną konfigurację `/root/server.cnf.preupgrade`. Tylko przy zgodnym
+dzienniku i sumie kopii dopuszcza repo docelowe, brak serwera podczas wymiany
+rodziny lub już zainstalowany docelowy RPM. Gdy serwer nie działa, wszystkie
+pozostałe węzły muszą potwierdzić zdrowy Primary o rozmiarze N−1. Drain obu
+proxy jest sprawdzany ponownie. Po przygotowaniu do startu playbook nie
+powtarza wymiany pakietów; sprawdza konfigurację, wersję, stan klastra oraz
+migrację tabel przed przywróceniem ruchu. Dziennik znika po udanym undrain
+na wszystkich proxy i końcowej kontroli zdrowia.
+
+Brak lub uszkodzenie dziennika przy częściowej wymianie, obcy węzeł albo
+niezgodna kopia wymagają ręcznej diagnostyki. Nie odtwarzaj dziennika z samej
+wersji RPM i nie usuwaj go, żeby ominąć blokadę. Kopia zawiera sekrety SST.
+
 ### 5a. Drain w ProxySQL
 
 ```bash
@@ -124,7 +144,7 @@ wymagane są kontrole rejestracji, runtime i aktywnych połączeń na wszystkich
 proxy. Preferuj `cluster-upgrade-node`, który wykonuje te kontrole i blokuje
 stop przy niespełnionych warunkach.
 
-### 5b. Upgrade na węźle (atomiczny skrypt — przerwanie w połowie zostawia węzeł zatrzymany, co jest bezpieczne dla klastra)
+### 5b. Upgrade na węźle (ręczna sekwencja diagnostyczna, bez dziennika wznowienia)
 
 ```bash
 ansible <węzeł> -i clusters/<klaster>/inventory.yml -b -m shell -a "set -e; \

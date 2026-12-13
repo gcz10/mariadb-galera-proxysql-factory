@@ -189,6 +189,23 @@ f15_cluster_rules:
     severity: "critical"
     noDataState: "Alerting"
 
+# Wspólny node-silent liczy wymagane maszyny ze WSZYSTKICH grup
+# `monitoring.agent_groups` (ProxySQL + opcjonalne infra/app), nie tylko proxy.
+# Lista jest równocześnie zbiorem dozwolonych node_name i progiem: obce/stare
+# serie nie mogą zasłonić wymaganego hosta. Duplikat hosta w dwóch grupach
+# znika przez `unique`; grupa opcjonalna bez hostów nie zmienia wyniku.
+# Pusty zbiór jest niepoprawny dla platformy, ale NIE może zamienić reguły
+# w cichy no-op: próg 0 nigdy by nie zapalił. Minimum 1 wymusza alarm.
+f15_shared_agent_hosts: >-
+  {{ (monitoring.agent_groups | default(['proxysql']))
+     | map('extract', groups) | select('defined')
+     | map('list') | select | flatten | unique | sort | list }}
+f15_shared_node_names: >-
+  {{ f15_shared_agent_hosts
+     | map('regex_replace', '^', (monitoring.pmm.cluster_name | default('')) ~ '-')
+     | list }}
+
+
 f15_shared_rules:
   # === Alert WARSTWY WSPOLNEJ — patrz komentarz przy samej regule ===
   #
@@ -231,9 +248,18 @@ f15_shared_rules:
     # Tu liczymy wezly, ktore REALNIE oddaly probke, a nie to, co mowi o sobie
     # klaster. Zmierzona latencja wykrycia to ~5 min (staleness magazynu
     # metryk), wiec `for` trzymamy krotkie — inaczej okno slepoty rosnie.
-    expr: "(count(count by (node_name) (node_boot_time_seconds{cluster=\"{{ cluster_label }}\"})) or vector(0)) < bool {{ proxysql.nodes_expected }}"
+    #
+    # Warstwa wspolna obejmuje tez hosty z opcjonalnych grup `agent_groups`
+    # (infra/app), wiec oczekiwane sa WSZYSTKIE, nie tylko para ProxySQL.
+    # Wczesniej `proxysql.nodes_expected=2` przeoczyl znikniecie infra. Filtr
+    # node_name dodatkowo wyklucza stare i obce serie, ktore zawyżaly `count`
+    # i maskowaly cichy wymagany wezel. `regex_escape` zachowuje kropki w
+    # nazwach hostow; alternatywy PromQL sa w calosci zakotwiczone.
+    # `to_json` daje poprawny, podwójnie escapowany literał PromQL (np. `\.`).
+    expr: "(count(count by (node_name) (node_boot_time_seconds{cluster=\"{{ cluster_label }}\",node_name=~{{ f15_shared_node_names | map('regex_escape') | join('|') | to_json }}})) or vector(0)) < bool {{ [f15_shared_agent_hosts | length, 1] | max }}"
     summary: >-
-      Mniej niz {{ proxysql.nodes_expected }} wezlow warstwy wspolnej oddaje metryki.
+      Mniej niz {{ [f15_shared_agent_hosts | length, 1] | max }} wezlow warstwy wspolnej
+      ({{ f15_shared_node_names | join(', ') }}) oddaje metryki do PMM.
       Wezel moze byc zarejestrowany i miec dzialajaca usluge pmm-agent, a mimo to nie raportowac.
     severity: "critical"
     noDataState: "Alerting"
