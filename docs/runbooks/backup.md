@@ -299,6 +299,40 @@ Restore jest odrzucany bez `CONFIRM=yes`, na schedulerze lub na hoście należą
 
 Wymóg "co najmniej jedna baza użytkownika" jest celowy — backup pustego serwera nie dowodzi odtwarzalności danych. Na klastrze z ruchem dane po prostu są. Świeżo postawiony klaster laboratoryjny jest jednak pusty i drill kończy się `E_INTEGRITY: Restored database contains zero user databases`, dopóki nie zapisano czegokolwiek. Do tego służy `make lab-seed-smoke CLUSTER=<name>` (`playbooks/lab_seed_smoke.yml`): zakłada `isa_test.restore_probe` z jednym wierszem, jest idempotentny (drugi przebieg raportuje `changed=0`) i odmawia pracy poza `cluster.profile: laboratory`. Nie jest wpięty w `f10_backup` ani `f10_restore` — automatyka wdrożeniowa nie zakłada schematów na klastrze z danymi.
 
+### Ręczna replika S3 → S3
+
+Przygotuj niezależny bucket S3 po HTTPS z markerem właściciela tego samego
+klastra. Konto źródłowe ma tylko listować i czytać obiekty; docelowe ma
+listować, czytać i publikować obiekty w buckecie repliki. Podaj pary kluczy
+przez środowisko: `GALERA_REPLICA_SOURCE_ACCESS_KEY` i
+`GALERA_REPLICA_SOURCE_SECRET_KEY` oraz `GALERA_REPLICA_DESTINATION_ACCESS_KEY`
+i `GALERA_REPLICA_DESTINATION_SECRET_KEY`. Klucz odszyfrowania nie jest potrzebny.
+
+W środowisku Python z zależnościami z `requirements-dev.txt`:
+
+```bash
+python3 tools/replicate-s3-backup.py \
+  --cluster example-cluster \
+  --source-endpoint https://source-s3.example.net --source-bucket example-backups \
+  --destination-endpoint https://offsite-s3.example.net --destination-bucket example-replica
+```
+
+Domyślnie wybierana jest najnowsza kompletna generacja; `--backup-name`
+wskazuje konkretną. Oba adresy wymagają `https://` i poprawnego certyfikatu.
+Nie umieszczaj w nich poświadczeń, ścieżek ani parametrów. Przy prywatnym CA
+ustaw `SSL_CERT_FILE` na plik PEM z zaufanymi CA obu endpointów.
+Zostaw miejsce w katalogu tymczasowym
+na artefakt i jego odczyt zwrotny. Uruchamiaj tylko jednego publikującego do
+tego bucketa naraz — sprawdzenie prefiksu i zapis nie są blokadą rozproszoną.
+
+`copied` oznacza publikację zaszyfrowanych plików z kontrolą SHA-256 po
+odczycie z celu. Metadane zachowują czas utworzenia kopii. `already_verified`
+oznacza identyczne metadane, checksumę i zaszyfrowaną zawartość w celu bez
+ponownego zapisu. Częściowa lub różna generacja w celu jest błędem i nie jest
+nadpisywana. Jeśli sprzątanie po nieudanej publikacji jest niedozwolone,
+operator musi sprawdzić niedokończony prefiks przed ponowieniem. Polecenie
+nie włącza harmonogramu, retencji ani alarmu dla repliki.
+
 ## Artefakty i retencja
 
 Kompletny artefakt `galera-<cluster>-YYYYmmdd-HHMMSS` zawiera:

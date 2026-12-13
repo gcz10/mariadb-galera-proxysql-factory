@@ -167,6 +167,9 @@ class GaleraBackupS3Tests(unittest.TestCase):
         name = "galera-claude-r10b-20260729-120000"
         payload = b"selected backup contents"
         self._add_generation(name, 1000, payload=payload)
+        key = f"{name}/metadata.json"
+        original = json.dumps(json.loads(self.client.objects[key]), indent=2).encode() + b"\n"
+        self.client.objects[key] = original
 
         def refuse(size):
             self.assertEqual(size, len(payload))
@@ -187,6 +190,7 @@ class GaleraBackupS3Tests(unittest.TestCase):
             read.reset_mock()
             artifact = self.backend.fetch_latest(work)
             self.assertEqual(artifact.payload_path.read_bytes(), payload)
+            self.assertEqual(artifact.metadata_path.read_bytes(), original)
             read.assert_called_once_with(self.backend.bucket, f"{name}/metadata.json")
             self.assertNotIn(f"{name}/metadata.json", [call.args[1] for call in download.call_args_list])
 

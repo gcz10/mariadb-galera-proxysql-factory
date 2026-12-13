@@ -349,9 +349,13 @@ class S3Backend:
             ) from exc
         return generations
 
-    def _backup_metadata(self, key: str) -> dict[str, Any]:
+    def _backup_metadata(self, key: str) -> tuple[dict[str, Any], bytes]:
+        # Replication must publish the same bytes we validated, not reserialize
+        # JSON or fetch a second, possibly different version of the object.
         try:
-            return self._get_json(key)
+            with self._open_object(key) as response:
+                raw = response.read()
+            return json.loads(raw.decode("utf-8")), raw
         except Exception as exc:
             raise BackupError("E_STORAGE", f"Unreadable metadata in '{key}': {exc}") from exc
 
@@ -371,17 +375,17 @@ class S3Backend:
             if not all(filename in files for filename in BACKUP_FILES):
                 continue
             key = f"{name}/metadata.json"
-            meta = self._backup_metadata(key)
+            meta, raw = self._backup_metadata(key)
             created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
             if newest is None or (created, name) > newest[:2]:
-                newest = created, name, meta
+                newest = created, name, meta, raw
 
         if newest is None:
             if backup_name is not None:
                 raise BackupError("E_STORAGE", f"No complete backup '{backup_name}' in S3 bucket '{self.bucket}'")
             raise BackupError("E_STORAGE", f"No complete backups found in S3 bucket '{self.bucket}' for cluster '{self.cluster_name}'")
 
-        _, chosen, meta = newest
+        _, chosen, meta, raw = newest
         _, expected_size = payload_expectations(meta, f"{chosen}/metadata.json")
         listed_size = getattr(generations[chosen]["backup.tar.enc"], "size", None)
         if listed_size is not None and listed_size != expected_size:
@@ -394,7 +398,7 @@ class S3Backend:
 
         work_dir.mkdir(parents=True, exist_ok=True)
         payload_path, checksum_path, metadata_path = (work_dir / filename for filename in BACKUP_FILES)
-        metadata_path.write_text(json.dumps(meta), encoding="utf-8")
+        metadata_path.write_bytes(raw)
         self.client.fget_object(self.bucket, f"{chosen}/backup.sha256", str(checksum_path))
         self.client.fget_object(self.bucket, f"{chosen}/backup.tar.enc", str(payload_path))
 
@@ -445,7 +449,7 @@ class S3Backend:
                         expired_incomplete.append(name)
                     continue
                 key = f"{name}/metadata.json"
-                meta = self._backup_metadata(key)
+                meta, _ = self._backup_metadata(key)
                 created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
                 payload = payload_expectations(meta, key)
                 if all(filename in files for filename in BACKUP_FILES):
