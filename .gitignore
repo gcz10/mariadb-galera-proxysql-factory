@@ -9,6 +9,8 @@ tests/lab/.env
 # Artefakty F0 i backupy
 /var/tmp/f0-*
 discovery-report-*.json
+# Lokalne mapy zawierają adresy infrastruktury i osadzony kod przeglądarki.
+/.archify/
 
 # Python/Ansible
 __pycache__/
@@ -72,6 +74,8 @@ playbooks/host_vars/localhost.yml
 # Watchdog agenta: konfiguracja lokalna operatora, nie kontrakt repozytorium.
 .omp/WATCHDOG.md
 .omp/WATCHDOG.yml
+.omp/config.yml
+.omp/config.yml.lock
 
 # Katalogi tymczasowe testow bramki zaufania hostom (clusters/trust-*).
 clusters/trust-*/
