@@ -248,26 +248,30 @@ def run_ansible(ctx: ProbeContext, pattern: str, script: str, timeout: int = 120
         return res
 
     res.returncode = proc.returncode
-    current: str | None = None
-    buf: list[str] = []
-    for line in (proc.stdout + proc.stderr).splitlines():
-        m = _HEADER_RE.match(line.strip())
-        if m:
-            if current is not None:
-                _store(res, current, buf)
-            current = m.group("host")
-            status = m.group("status").rstrip("!")
-            rest = m.group("rest").strip()
-            if status in ("FAILED", "UNREACHABLE"):
-                res.errors[current] = rest or status
-                buf = []
-            else:
-                res.errors.pop(current, None)
-                buf = []
-        elif current is not None and current not in res.errors:
-            buf.append(line)
-    if current is not None:
-        _store(res, current, buf)
+    # Each stream is parsed on its own. Controller warnings on stderr (for
+    # example a Python deprecation notice from the installed Ansible) would
+    # otherwise extend the last host's stdout body and corrupt its JSON.
+    for stream in (proc.stdout, proc.stderr):
+        current: str | None = None
+        buf: list[str] = []
+        for line in stream.splitlines():
+            m = _HEADER_RE.match(line.strip())
+            if m:
+                if current is not None:
+                    _store(res, current, buf)
+                current = m.group("host")
+                status = m.group("status").rstrip("!")
+                rest = m.group("rest").strip()
+                if status in ("FAILED", "UNREACHABLE"):
+                    res.errors[current] = rest or status
+                    buf = []
+                else:
+                    res.errors.pop(current, None)
+                    buf = []
+            elif current is not None and current not in res.errors:
+                buf.append(line)
+        if current is not None:
+            _store(res, current, buf)
     return res
 
 
