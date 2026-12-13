@@ -43,6 +43,12 @@ REPO = Path(__file__).resolve().parents[2]
 PLAYBOOK = REPO / "playbooks" / "cluster_upgrade_node.yml"
 IDENTITY_REAL = "/etc/proxysql/admin-check.cnf"
 REPO_FILE_REAL = "/etc/yum.repos.d/mariadb.repo"
+# Strażnik czyta dziennik wznowienia i sumę kopii konfiguracji z /root.
+# Na runnerze CI `stat /root/...` to Permission denied zamiast "brak pliku",
+# więc fixture musi je przepisać do piaskownicy — PER HOST, bo dziennik
+# innego węzła ma zablokować operację, a wspólna ścieżka zasłaniałaby to.
+JOURNAL_REAL = "/root/isa-upgrade.json"
+SNAPSHOT_REAL = "/root/server.cnf.preupgrade"
 
 TARGET_NODE = "gnode2"
 TARGET_IP = "10.53.0.12"
@@ -222,6 +228,12 @@ def build_fixture(base):
 
     source = deep_replace(load_plays(), IDENTITY_REAL, str(identity))
     source = deep_replace(source, REPO_FILE_REAL, str(repo_file))
+    source = deep_replace(
+        source, JOURNAL_REAL, str(base) + "/state/{{ inventory_hostname }}/checkpoint.json"
+    )
+    source = deep_replace(
+        source, SNAPSHOT_REAL, str(base) + "/state/{{ inventory_hostname }}/server.cnf.preupgrade"
+    )
     validation = play_named(source, "walidacja parametrów")
     guard = play_named(source, "strażnik ścieżki")
     drain = play_named(source, "drain węzła")
@@ -279,6 +291,15 @@ def build_fixture(base):
     site.write_text(
         yaml.safe_dump([validation, guard, drain, upgrade], sort_keys=False), encoding="utf-8"
     )
+    # Kontrakt hermetyczności: żadna kontrola w fixture nie może czytać
+    # produkcyjnego /root. Bez tego test zielony na Macu (brak /root) pada na
+    # Linuxie z Permission denied — dokładnie ten rozjazd, który tu zamykamy.
+    site_text = site.read_text(encoding="utf-8")
+    for production_path in (JOURNAL_REAL, SNAPSHOT_REAL):
+        assert production_path not in site_text, (
+            f"fixture zostawia produkcyjną ścieżkę {production_path}; "
+            "przepisz ją do piaskownicy per host"
+        )
 
     return {
         "base": base,
