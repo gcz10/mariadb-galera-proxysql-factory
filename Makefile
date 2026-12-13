@@ -16,7 +16,7 @@
         lab-hardening-verify lab-selinux-verify lab-tls-expired-verify lab-monitoring-verify lab-rolling-restart-verify \
         lab-upgrade-plan-verify lab-patch-verify lab-drift-verify lab-gcache-verify lab-seed-smoke lab-seed-dataset lab-proxysql-failover-test lab-admin-isolation-verify lab-post-build-gate \
         lint verify-no-mass-restart verify-no-double-bootstrap verify-zero-hardcode verify-role-contract verify-no-conditional-env verify-no-secrets-leak verify-proxysql-tenancy verify-no-state-latest verify-docs-fetch-hook verify-address-collision verify-dead-code verify-inventory-tf verify-lockfiles \
-        infra-teardown infra-provision cluster-trust-hosts cluster-deregister cluster-deregister-verify fleet-state \
+        infra-teardown infra-provision cluster-trust-hosts cluster-deregister cluster-deregister-verify fleet-state infra-diagram \
         platform-validate platform-trust-hosts platform-deploy platform-firewall platform-firewall-verify platform-infra platform-proxysql platform-monitor-rotate platform-endpoint platform-monitoring platform-pmm-backup platform-alerts platform-adopt platform-build platform-verify
 
 CLUSTER ?= example-cluster
@@ -499,6 +499,12 @@ platform-firewall-verify:  ## Zweryfikuj politykę firewalld i filtr ingress Doc
 fleet-state:  ## Co naprawde zyje: maszyny w puli, definicje w repo, wspolne endpointy
 	@: "$${PROXMOX_VE_API_TOKEN:?Ustaw PROXMOX_VE_API_TOKEN poza repozytorium}"
 	python3 tests/lab/fleet-state.py
+
+ARCHIFY ?= $(HOME)/.agents/skills/archify/bin/archify.mjs
+INFRA_DIAGRAM_DIR ?= .archify/fleet
+
+infra-diagram:  ## Generuj statyczną topologię floty i klastrów (Archify, bez połączeń do labu)
+	python3 tools/infra-diagram.py --archify "$(ARCHIFY)" --output-dir "$(INFRA_DIAGRAM_DIR)"
 
 platform-build:  ## Cala warstwa wspolna jednym poleceniem: validate→deploy→firewall→infra→proxysql→endpoint→monitoring→alerts→sonda
 	$(platform_guard)
