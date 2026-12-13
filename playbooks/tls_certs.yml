@@ -83,6 +83,74 @@
     group: "{{ tls_file_owner | default('mysql') }}"
     mode: "0750"
 
+# Tylko play rotacji zamiast restartu wykonuje FLUSH SSL. Znacznik musi
+# poprzedzać pierwszą podmianę PEM, również gdy zmienia się wyłącznie CA.
+- name: "TLS: zapisz obowiązek przeładowania przed kopiowaniem"
+  when: tls_rotation_pending_marker is defined
+  vars:
+    tls_rotation_pems: >-
+      {{ [{'src': tls_ca_src, 'dest': 'ca.pem'},
+          {'src': tls_cert_src, 'dest': 'server-cert.pem'}]
+         + ([{'src': tls_key_src, 'dest': 'server-key.pem'}]
+            if (tls_deploy_key | default(true) | bool) else []) }}
+  block:
+    - name: "TLS: sprawdź, czy poprzednia rotacja jest niedokończona"
+      ansible.builtin.stat:
+        path: "{{ tls_rotation_pending_marker }}"
+        get_checksum: false
+        get_attributes: false
+        get_mime: false
+      register: tls_rotation_pending
+
+    - name: "TLS: oblicz sumy kontrolne źródłowych PEM na kontrolerze"
+      ansible.builtin.stat:
+        path: "{{ item.src }}"
+        checksum_algorithm: sha256
+        follow: true
+        get_attributes: false
+        get_mime: false
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_become: false
+      loop: "{{ tls_rotation_pems }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      register: tls_rotation_sources
+      failed_when: tls_rotation_sources.stat.checksum is not defined
+      when: not tls_rotation_pending.stat.exists
+
+    - name: "TLS: oblicz sumy kontrolne wdrożonych PEM"
+      ansible.builtin.stat:
+        path: "{{ tls_dir | default('/etc/mysql/tls') }}/{{ item.dest }}"
+        checksum_algorithm: sha256
+        follow: true
+        get_attributes: false
+        get_mime: false
+      loop: "{{ tls_rotation_pems }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      register: tls_rotation_destinations
+      when: not tls_rotation_pending.stat.exists
+
+    - name: "TLS: rozpoznaj zmiany treści albo zaległe przeładowanie"
+      ansible.builtin.set_fact:
+        tls_rotation_reload_needed: >-
+          {{ tls_rotation_pending.stat.exists
+             or ((tls_rotation_sources.results | map(attribute='stat.checksum') | list)
+                 != (tls_rotation_destinations.results | map(attribute='stat.checksum', default='') | list)) }}
+
+    - name: "TLS: utrwal znacznik przed pierwszą zmianą PEM"
+      ansible.builtin.file:
+        path: "{{ tls_rotation_pending_marker }}"
+        state: touch
+        mode: "0600"
+        owner: root
+        group: root
+      when:
+        - tls_rotation_reload_needed | bool
+        - not tls_rotation_pending.stat.exists
+
 - name: "TLS: skopiuj CA"
   ansible.builtin.copy:
     src: "{{ tls_ca_src }}"

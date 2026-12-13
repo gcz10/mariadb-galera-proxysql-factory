@@ -168,6 +168,19 @@ else:
 '
 }
 
+current_vm_status() {
+  local vmid="$1" node="$2"
+  api "${PROXMOX_VE_ENDPOINT%/}/api2/json/nodes/$node/qemu/$vmid/status/current" |
+    python3 -c '
+import json, sys
+
+status = (json.load(sys.stdin).get("data") or {}).get("status")
+if status not in ("running", "stopped"):
+    raise SystemExit(1)
+print(status)
+'
+}
+
 # Pętla biegnie w subshellu potoku (`while read`), wiec `exit 1` wewnatrz
 # ustawia tylko kod potoku — bez `pipefail`-swiadomego przekazania rc do
 # glownej powloki skrypt konczylby sukces mimo porazki taska (audit 2026-09-07).
@@ -201,24 +214,37 @@ while read -r vmid node name status; do
       ;;
   esac
 
-  if [ "$status" = "running" ]; then
-    stop_upid=$(api -X POST "${PROXMOX_VE_ENDPOINT%/}/api2/json/nodes/$node/qemu/$vmid/status/stop" |
-      python3 -c 'import json,sys; print(json.load(sys.stdin).get("data") or "")') || true
-    if [ -n "$stop_upid" ]; then
-      wait_task "$stop_upid" "$node" "stop $vmid" || { echo "FAIL: $vmid — stop nieudany" >&2; rc_delete=1; break; }
-    fi
-  fi
-  # Powtorka PO zatrzymaniu: `wait_task` moze trwac minuty, a to wlasnie
-  # najdluzsze okno na przejecie VMID przez nowa maszyne.
-  check=$(revalidate_orphan "$vmid" "$node" "$name") || {
-    echo "FAIL: $vmid — nie udalo sie potwierdzic tozsamosci maszyny przed DELETE" >&2
+  status=$(current_vm_status "$vmid" "$node") || {
+    echo "FAIL: $vmid — nie udalo sie odczytac aktualnego stanu VM — NIE kasuje" >&2
     rc_delete=1
     break
   }
-  if [ "$check" != "orphan" ]; then
-    echo "FAIL: $vmid — po zatrzymaniu tozsamosc sie zmienila ($check) — NIE kasuje" >&2
-    rc_delete=1
-    continue
+  if [ "$status" = "running" ]; then
+    if ! stop_upid=$(api -X POST "${PROXMOX_VE_ENDPOINT%/}/api2/json/nodes/$node/qemu/$vmid/status/stop" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin).get("data") or "")') ||
+      [ -z "$stop_upid" ]; then
+      echo "FAIL: $vmid — PVE nie potwierdzilo zadania stop — NIE kasuje" >&2
+      rc_delete=1
+      break
+    fi
+    wait_task "$stop_upid" "$node" "stop $vmid" || { echo "FAIL: $vmid — stop nieudany" >&2; rc_delete=1; break; }
+
+    # Czekanie na stop otwiera okno na restart VM lub ponowne użycie VMID.
+    check=$(revalidate_orphan "$vmid" "$node" "$name") || {
+      echo "FAIL: $vmid — nie udalo sie potwierdzic tozsamosci maszyny przed DELETE" >&2
+      rc_delete=1
+      break
+    }
+    if [ "$check" != "orphan" ]; then
+      echo "FAIL: $vmid — po zatrzymaniu tozsamosc sie zmienila ($check) — NIE kasuje" >&2
+      rc_delete=1
+      continue
+    fi
+    if ! status=$(current_vm_status "$vmid" "$node") || [ "$status" != "stopped" ]; then
+      echo "FAIL: $vmid — brak potwierdzonego stanu stopped po stop — NIE kasuje" >&2
+      rc_delete=1
+      break
+    fi
   fi
   # purge=1 zdejmuje wpisy z zadan zapasowych i replikacji, drugi parametr
   # kasuje wolumeny nieprzypisane do konfiguracji — bez tego zostaja sieroty ZFS

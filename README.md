@@ -99,6 +99,34 @@ Przed zmianą hosta lub wyłączeniem użyj starej deklaracji i uruchom
 Po usunięciu deklaracji sondy uruchom ponownie `make cluster-alerts`.
 Usuń też przydział portu z platformy i zastosuj jej zaporę.
 
+## Blokada prac administracyjnych
+
+Operacje zmieniające stan klastra lub platformy zajmują wspólną blokadę
+na hoście `proxysql_node_idx: 1`. Wszystkie inwentarze tej samej pary muszą
+wskazywać ten sam host pod indeksem 1. Zapewnij dostęp SSH i sudo także
+przy `--limit` na pojedynczy węzeł Galery. Różne pary pracują niezależnie.
+
+Przy `BUSY` sprawdź nazwę operacji, operatora, czas rozpoczęcia i ID.
+Nie ponawiaj operacji w innym checkoutcie. Blokada obejmuje także bezpośrednie
+uruchomienie playbooka z `playbooks/` i cały wieloetapowy cel Make, np.
+`cluster-recover`. Nie obejmuje ręcznych komend SQL/SSH, zadań cron ani
+tworzenia infrastruktury przed skonfigurowaniem SSH.
+
+Zwykły błąd zadania zwalnia blokadę. Po utracie kontrolera, przerwaniu SSH
+lub zabiciu procesu może ona pozostać. Nie ma automatycznego przedawnienia.
+Na koordynatorze sprawdź `/var/lib/isa-maintenance.lock` oraz stan hostów
+i potwierdź z operatorem, że prace ustały. Dopiero wtedy pod wyłączną blokadą
+pliku ponownie porównaj ID i wyzeruj zawartość, **nie usuwaj pliku**.
+
+## Odświeżanie terminów TLS
+
+Przy `tls.mode: full` po zmianie certyfikatów lub CA uruchom
+`make cluster-monitoring-refresh CLUSTER=<nazwa>`. Po rotacji wspólnego
+frontendu zrób to dla każdego najemcy. Po aktualizacji reguły zastosuj
+`make cluster-alerts CLUSTER=<nazwa>`. Alarm uwzględnia najwcześniejszy
+termin spośród certyfikatów Galery, frontendów ProxySQL i ich CA.
+Niepełny pomiar oznacza błąd, nie potwierdzenie ważności.
+
 ## Zależności deweloperskie
 
 Testy jednostkowe, walidatory, `pyflakes` i `ansible-lint` potrzebują pakietów

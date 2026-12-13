@@ -4,12 +4,18 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "roles" / "galera_backup" / "files"))
 
 from galera_backup import backup, common, pipeline  # noqa: E402
+
+
+def _physical_backup_fixture(work_dir, *_args):
+    (work_dir / "raw").mkdir()
+    return "uuid-1", "100", "11.4.12"
 
 
 class GaleraBackupWorkflowTests(unittest.TestCase):
@@ -170,6 +176,8 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
             env_path.write_text('GALERA_BACKUP_ENCRYPTION_KEY="enc_key_999"\nGALERA_BACKUP_S3_ACCESS_KEY="s3_access_888"\nGALERA_BACKUP_S3_SECRET_KEY="s3_secret_777"\nGALERA_BACKUP_PROXYSQL_STATS_USER="admin"\nGALERA_BACKUP_PROXYSQL_STATS_PASSWORD="proxysql_pass_999"\n')
             os.chmod(env_path, 0o600)
 
+            Path(cfg_data["paths"]["datadir"]).mkdir()
+
             with patch("socket.gethostname", return_value="gnode4"):
                 fake_backend = MagicMock()
                 with patch.object(backup, "get_storage_backend", return_value=fake_backend):
@@ -201,6 +209,57 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
                             "not fully healthy",
                             state["last_failure"]["error_message"],
                         )
+    def test_backup_rejects_working_set_larger_than_staging_before_desync(self):
+        mib = 1024 * 1024
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            datadir = root / "datadir"
+            datadir.mkdir()
+            # A single physical copy fits and 700 MiB beats the old 500 MiB
+            # check, but staging two 400 MiB copies does not.
+            with (datadir / "ibdata1").open("wb") as file:
+                file.truncate(400 * mib)
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "format_version": 1,
+                "cluster_name": "claude-r10b",
+                "local_role": "scheduler",
+                "node_system_address": "192.168.1.51",
+                "galera_nodes_expected": 3,
+                "backend": {"type": "filesystem", "mount_point": str(root / "storage")},
+                "paths": {
+                    "install_root": str(root), "cluster_dir": str(root / "state"),
+                    "staging_root": str(root / "staging"), "datadir": str(datadir),
+                    "socket": str(root / "db.sock"), "metric_file": str(root / "backup.prom"),
+                },
+            }))
+            secrets = root / "secrets.env"
+            secrets.write_text('GALERA_BACKUP_ENCRYPTION_KEY="fixture-key"\n')
+            secrets.chmod(0o600)
+            healthy = {
+                "wsrep_local_state_comment": "Synced",
+                "wsrep_cluster_status": "Primary",
+                "wsrep_ready": "ON",
+                "wsrep_connected": "ON",
+                "wsrep_cluster_size": "3",
+                "wsrep_flow_control_paused_ns": "1000",
+            }
+
+            with (
+                patch.object(backup, "query_galera_vars", return_value=healthy),
+                patch.object(backup, "get_storage_backend") as backend,
+                patch.object(backup, "set_wsrep_desync") as desync,
+                patch.object(backup, "perform_physical_backup") as physical,
+                patch("os.statvfs", return_value=SimpleNamespace(f_frsize=4096, f_bavail=700 * mib // 4096)),
+            ):
+                with self.assertRaisesRegex(pipeline.BackupError, "Insufficient free disk space for backup staging") as ctx:
+                    pipeline.run_backup(config, secrets, "claude-r10b")
+                self.assertEqual(ctx.exception.code, "E_STORAGE")
+            backend.assert_not_called()
+            desync.assert_not_called()
+            physical.assert_not_called()
+            self.assertFalse((root / "staging").exists())
+
     def test_run_backup_flow_control_excess_fails(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -234,6 +293,8 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
             env_path.write_text('GALERA_BACKUP_ENCRYPTION_KEY="enc_key_999"\nGALERA_BACKUP_S3_ACCESS_KEY="s3_access_888"\nGALERA_BACKUP_S3_SECRET_KEY="s3_secret_777"\nGALERA_BACKUP_PROXYSQL_STATS_USER="admin"\nGALERA_BACKUP_PROXYSQL_STATS_PASSWORD="proxysql_pass_999"\n')
             os.chmod(env_path, 0o600)
 
+            Path(cfg_data["paths"]["datadir"]).mkdir()
+
             galera_vars_seq = [
                 # Initial preflight: healthy
                 {
@@ -265,8 +326,7 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
                     # Mock backend
                     fake_backend = MagicMock()
                     with patch.object(backup, "get_storage_backend", return_value=fake_backend):
-                        with patch.object(backup, "perform_physical_backup") as mock_backup:
-                            mock_backup.return_value = ("uuid-123", "456", "11.4.12")
+                        with patch.object(backup, "perform_physical_backup", side_effect=_physical_backup_fixture):
                             def fake_exec(cmd, env=None, cwd=None, timeout=None):
                                 # If openssl output file is in cmd, create dummy file
                                 for i, arg in enumerate(cmd):
@@ -353,13 +413,15 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
                     return (0, "192.168.1.52\n", "")
                 return (0, "", "")
 
+            Path(cfg_data["paths"]["datadir"]).mkdir()
+
             # Happy path exercises the REAL writer guard: stop the setUp patch so
             # assert_scheduler_is_not_writer runs and its argv reaches _exec.
             self.writer_guard.stop()
             with patch("socket.gethostname", return_value="gnode4"):
                 with patch.object(backup, "query_galera_vars", return_value=galera_vars):
                     with patch.object(backup, "get_storage_backend", return_value=fake_backend):
-                        with patch.object(backup, "perform_physical_backup", return_value=("uuid-1", "100", "11.4.12")):
+                        with patch.object(backup, "perform_physical_backup", side_effect=_physical_backup_fixture):
                             with patch.object(pipeline.CommandRunner, "_exec", side_effect=fake_exec) as mock_exec:
                                 # Mock tar file creation
                                 with patch("subprocess.Popen") as mock_popen:
@@ -479,6 +541,7 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
                 "E_STORAGE",
                 "SMB unmount failed",
             )
+            (td_path / "datadir").mkdir()
 
             def fake_exec(cmd, env=None, cwd=None, timeout=None):
                 for index, argument in enumerate(cmd):
@@ -489,7 +552,7 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
             with patch("socket.gethostname", return_value="gnode4"):
                 with patch.object(backup, "query_galera_vars", return_value=galera_vars):
                     with patch.object(backup, "get_storage_backend", return_value=fake_backend):
-                        with patch.object(backup, "perform_physical_backup", return_value=("uuid-1", "100", "11.4.12")):
+                        with patch.object(backup, "perform_physical_backup", side_effect=_physical_backup_fixture):
                             with patch.object(pipeline.CommandRunner, "_exec", side_effect=fake_exec):
                                 with patch("subprocess.Popen") as mock_popen:
                                     mock_proc = MagicMock()
@@ -573,6 +636,7 @@ class GaleraBackupWorkflowTests(unittest.TestCase):
             os.chmod(env_path, 0o600)
 
             # Zdrowy stan klastra, ALE bez wsrep_flow_control_paused_ns.
+            (td_path / "datadir").mkdir()
             galera_vars = {
                 "wsrep_local_state_comment": "Synced",
                 "wsrep_cluster_status": "Primary",

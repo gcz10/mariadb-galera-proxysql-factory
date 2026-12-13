@@ -31,7 +31,7 @@ from .common import (
 )
 from .config import load_run_config, load_secrets
 from .errors import BackupError, combine_failures
-from .fsutil import file_sha256_and_size, remove_sensitive_work_dir
+from .fsutil import file_sha256_and_size, filesystem_space, remove_sensitive_work_dir
 from .locking import LockManager, resolve_lock_path
 from .restore_helpers import (
     clear_datadir,
@@ -156,12 +156,19 @@ def run_restore(
         cfg.paths.staging_root.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix=f"restore-{cluster_name}-", dir=str(cfg.paths.staging_root)))
         os.chmod(work_dir, 0o700)
+
+        def check_fetch_space(encrypted_size: int) -> None:
+            # Ciphertext and the decrypted tar coexist during decryption.
+            # Ciphertext length bounds the tar, but cannot tell us the extracted
+            # footprint; that is measured after decryption, before extraction.
+            staging = filesystem_space(work_dir)
+            staging.require("restore download and decryption", 2 * staging.allocation(encrypted_size))
+
         if backup_name is None:
             event_mgr.emit("restore.fetch_latest", {})
-            art_set = backend.fetch_latest(work_dir)
         else:
             event_mgr.emit("restore.fetch_selected", {"backup_name": backup_name})
-            art_set = backend.fetch_latest(work_dir, backup_name=backup_name)
+        art_set = backend.fetch_latest(work_dir, backup_name=backup_name, check_payload_space=check_fetch_space)
 
         # 1. Check metadata
         meta = json.loads(art_set.metadata_path.read_text(encoding="utf-8"))
@@ -197,8 +204,9 @@ def run_restore(
                 f"Encrypted payload SHA-256 mismatch: expected {expected_enc_sha}, got {enc_sha}",
             )
 
-        # 3. Decrypt payload — v3 (strumieniowy GCM), v2 (GCM one-shot)
-        # albo legacy v1 (CBC przez openssl, kopie sprzed migracji).
+        # 3. Recheck against the real payload size and current staging capacity.
+        staging = filesystem_space(work_dir)
+        staging.require("restore decryption", staging.allocation(enc_size))
         tar_path = work_dir / "backup.tar"
         decrypt_payload(
             art_set.payload_path,
@@ -206,6 +214,7 @@ def run_restore(
             secrets["GALERA_BACKUP_ENCRYPTION_KEY"],
             runner,
         )
+        art_set.payload_path.unlink()
 
         # 4. Check plaintext SHA-256 without loading the tar archive into RAM.
         plain_sha, _ = file_sha256_and_size(tar_path)
@@ -216,25 +225,43 @@ def run_restore(
                 f"Plaintext SHA-256 mismatch: expected {expected_plain_sha}, got {plain_sha}"
             )
 
-        # 5. Inspect tar safety and extract
+        # 5. Inspect tar safety and measure the extracted files in filesystem blocks.
         extracted_dir = work_dir / "extracted"
-        extracted_dir.mkdir(parents=True, exist_ok=True)
-
         with tarfile.open(tar_path) as tf:
-            for member in tf.getmembers():
+            members = tf.getmembers()
+            staging = filesystem_space(work_dir)
+            target = filesystem_space(cfg.paths.datadir)
+            extract_size = staging.block_size
+            copy_size = target.block_size
+            for member in members:
                 if not is_safe_tar_member(member):
                     raise BackupError("E_INTEGRITY", f"Unsafe tar member '{member.name}' rejected")
-            if sys.version_info >= (3, 12):
-                tf.extractall(extracted_dir, filter="data")
+                extract_size += staging.block_size if member.isdir() else staging.allocation(member.size)
+                copy_size += target.block_size if member.isdir() else target.allocation(member.size)
+
+            if staging.device == target.device:
+                # The extracted tree survives copy-back; the tar does not.
+                tar_allocation = tar_path.stat().st_blocks * 512
+                min(staging, target, key=lambda space: space.free).require(
+                    "restore extraction and copy-back on shared staging/target filesystem",
+                    extract_size + max(0, copy_size - tar_allocation),
+                )
             else:
-                tf.extractall(extracted_dir)
+                staging.require("restore extraction", extract_size)
+                target.require("restore copy-back", copy_size)
 
-        # The plaintext archive has served its purpose; remove it immediately,
-        # mirroring the backup path, so decrypted data never lingers on disk.
-        if tar_path.exists():
-            tar_path.unlink()
+            extracted_dir.mkdir()
+            if sys.version_info >= (3, 12):
+                tf.extractall(extracted_dir, members=members, filter="data")
+            else:
+                tf.extractall(extracted_dir, members=members)
 
-        # 6. Clear datadir & copy-back
+        tar_path.unlink()
+
+        # 6. Recheck copy-back before destroying existing data. The free-space
+        # snapshot accounts for any extracted files on the same filesystem.
+        # Do not count on deleting the datadir to free space (e.g. snapshots).
+        filesystem_space(cfg.paths.datadir).require("restore copy-back", copy_size)
         clear_datadir(cfg.paths.datadir)
 
         cmd_cb = ["mariadb-backup", "--copy-back", f"--target-dir={extracted_dir}", f"--datadir={cfg.paths.datadir}"]

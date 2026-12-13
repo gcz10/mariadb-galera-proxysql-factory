@@ -99,6 +99,7 @@ class _Fixture:
         )
         os.chmod(self.secrets_path, 0o600)
         self.cluster_dir.mkdir(parents=True, exist_ok=True)
+        (self.td / "datadir").mkdir()
 
     def run(self):
         return backup.run_backup(

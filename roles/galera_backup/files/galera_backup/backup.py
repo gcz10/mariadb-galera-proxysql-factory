@@ -13,10 +13,11 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import signal
 import socket
+import stat
 import subprocess
+import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -37,10 +38,18 @@ from .common import (
     restore_default_context,
     set_module_redactor,
 )
-from .crypto import ENCRYPTION_METHOD_V3, FORMAT_VERSION, encrypt_payload
+from .crypto import ENCRYPTION_METHOD_V3, FORMAT_VERSION, HEADER_LEN, TAG_LEN, encrypt_payload
 from .config import RunConfig, load_run_config, load_secrets
 from .errors import BackupError, combine_failures
-from .fsutil import atomic_write, file_sha256_and_size, remove_sensitive_work_dir
+from .fsutil import (
+    FilesystemSpace,
+    atomic_write,
+    file_sha256_and_size,
+    filesystem_space,
+    remove_sensitive_work_dir,
+    remove_tree_or_raise,
+    round_up,
+)
 from .locking import LockManager, resolve_lock_path
 from .runner import CommandRunner, SecretRedactor
 from .secrets import redactable_secret_values, sensitive_secret_values
@@ -296,6 +305,46 @@ def elect_backup_donor(
 
     preferred = (cfg.scheduler_system_address or "").strip()
     return preferred if preferred in healthy else healthy[0]
+
+
+def _backup_tree_sizes(root: Path, space: FilesystemSpace) -> tuple[int, int]:
+    """Estimate raw allocation and uncompressed tar length from one tree walk."""
+    raw_size = space.block_size
+    tar_size = 3 * tarfile.BLOCKSIZE  # root directory and two end-of-archive blocks
+
+    def fail_walk(exc: OSError) -> None:
+        # Files and subdirectories can disappear while walking a live datadir.
+        # A missing root or any other walk error makes the estimate unusable.
+        if not isinstance(exc, FileNotFoundError) or exc.filename == os.fspath(root):
+            raise exc
+
+    try:
+        for directory, subdirs, files in os.walk(root, onerror=fail_walk):
+            parent = Path(directory)
+            for entries in (subdirs, files):
+                for name in entries:
+                    path = parent / name
+                    try:
+                        entry = path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    tar_size += tarfile.BLOCKSIZE
+                    # A long name or symlink target may need an extended header.
+                    name_size = len(os.fsencode(f"./{path.relative_to(root)}")) + 2
+                    if name_size > 100:
+                        tar_size += tarfile.BLOCKSIZE + round_up(name_size, tarfile.BLOCKSIZE)
+                    if stat.S_ISREG(entry.st_mode):
+                        raw_size += space.allocation(entry.st_size)
+                        tar_size += round_up(entry.st_size, tarfile.BLOCKSIZE)
+                    else:
+                        raw_size += space.block_size
+                        if stat.S_ISLNK(entry.st_mode):
+                            link_size = len(os.fsencode(os.readlink(path))) + 1
+                            if link_size > 100:
+                                tar_size += tarfile.BLOCKSIZE + round_up(link_size, tarfile.BLOCKSIZE)
+    except OSError as exc:
+        raise BackupError("E_STORAGE", f"Cannot estimate backup working set at '{root}': {exc}") from exc
+    return raw_size, round_up(tar_size, tarfile.RECORDSIZE)
 
 
 def perform_physical_backup(
@@ -573,6 +622,21 @@ def run_backup(
         # nigdy nie leci z aktywnego writera (ISC-39).
         assert_scheduler_is_not_writer(cfg, secrets, runner, curr_host)
 
+        # The live datadir is an estimate, not a reservation: data outside it
+        # and growth during backup/prepare are not known here. Recheck staged data.
+        staging = filesystem_space(cfg.paths.staging_root)
+        raw_size, tar_size = _backup_tree_sizes(cfg.paths.datadir, staging)
+        tar_allocation = staging.allocation(tar_size)
+        encrypted_allocation = staging.allocation(tar_size + HEADER_LEN + TAG_LEN)
+        staging.require(
+            "backup staging",
+            max(
+                raw_size + tar_allocation,
+                tar_allocation + encrypted_allocation,
+                2 * encrypted_allocation if b_type == "s3" else 0,
+            ),
+        )
+
         backend = get_storage_backend(cfg, secrets, runner)
         event_mgr.emit("backend.preflight", {"backend": b_type})
         backend.preflight()
@@ -600,12 +664,7 @@ def run_backup(
 
         fc_initial = _flow_control_paused_ns(gal_vars)
 
-        # Free space check
         cfg.paths.staging_root.mkdir(parents=True, exist_ok=True)
-        usage = shutil.disk_usage(cfg.paths.staging_root)
-        if usage.free < 500 * 1024 * 1024:
-            raise BackupError("E_STORAGE", f"Insufficient free disk space on staging root {cfg.paths.staging_root}")
-
         backup_name = f"galera-{cluster_name}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
         work_dir = Path(tempfile.mkdtemp(prefix=f"{backup_name}-", dir=str(cfg.paths.staging_root)))
         os.chmod(work_dir, 0o700)
@@ -640,6 +699,9 @@ def run_backup(
         payload_file = work_dir / "backup.tar.enc"
         checksum_file = work_dir / "backup.sha256"
         metadata_file = work_dir / "metadata.json"
+        staging = filesystem_space(work_dir)
+        _, tar_size = _backup_tree_sizes(raw_dir, staging)
+        staging.require("backup archiving", staging.allocation(tar_size))
 
         # Create tar and compute plaintext sha. stdout is streamed to disk so the
         # archive is never buffered in memory; stderr must still be drained or a
@@ -677,6 +739,13 @@ def run_backup(
                         tar_proc.kill()
                     tar_proc.wait()
                 raise
+        remove_tree_or_raise(raw_dir, "E_STORAGE", "raw backup directory")
+        staging = filesystem_space(work_dir)
+        staging.require(
+            "backup encryption",
+            staging.allocation(tar_file.stat().st_size + HEADER_LEN + TAG_LEN),
+        )
+
         hasher = hashlib.sha256()
         with open(tar_file, "rb") as f_tar:
             while True:

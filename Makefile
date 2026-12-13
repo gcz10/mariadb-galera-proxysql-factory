@@ -41,6 +41,15 @@ CLUSTER_RUN = -i clusters/$(CLUSTER)/inventory.yml -e @clusters/$(CLUSTER)/clust
 PLATFORM ?= example
 PLATFORM_DIR = platform/$(PLATFORM)
 PLATFORM_OPTS = -i $(PLATFORM_DIR)/inventory.yml -e @$(PLATFORM_DIR)/platform.yml $(ANSIBLE_OPTS)
+
+# Pojedynczy playbook blokuje się sam (isa_maintenance). Operacja wieloetapowa
+# zachowuje tego samego właściciela również pomiędzy procesami Ansible.
+# make -n ma pokazać pełny graf podcelów bez połączenia z koordynatorem.
+override maintenance_outer := $(if $(ISA_MAINTENANCE_ID)$(findstring n,$(firstword -$(MAKEFLAGS))),,yes)
+override cluster_op = python3 tools/maintenance.py run clusters/$(CLUSTER)/inventory.yml $@
+override platform_op = python3 tools/maintenance.py run $(PLATFORM_DIR)/inventory.yml $@
+override submake = $(MAKE) $@
+
 # Root terraform warstwy wspolnej — jak TF_DIR dla najemcy, nadpisywalny.
 PLATFORM_TF_DIR ?= terraform/$(PLATFORM)
 override platform_environment = $(shell python3 -c "import yaml; c=yaml.safe_load(open('$(PLATFORM_DIR)/platform.yml')) or {}; print((c.get('platform') or {}).get('environment', ''))" 2>/dev/null)
@@ -72,7 +81,8 @@ monitoring_enabled = $(shell python3 -c "import yaml,sys; c=yaml.safe_load(open(
 monitoring_skip_note = echo "SKIP: monitoring.enabled=false w clusters/$(CLUSTER)/cluster.yml — pomijam rejestracje w PMM"
 # Sonda SQL jest opt-in. Nieczytelna deklaracja nie moze zostac uznana za
 # "brak sondy": regula alertowa i tak powstanie i alarmowalaby bez probek.
-app_sql_probe_declared = $(shell python3 -c "import yaml; c=yaml.safe_load(open('clusters/$(CLUSTER)/cluster.yml')) or {}; print(str('app_sql_probe' in (c.get('monitoring') or {})).lower())" 2>/dev/null || echo unknown)
+override app_sql_probe_declared = $(shell python3 -c "import yaml; c=yaml.safe_load(open('clusters/$(CLUSTER)/cluster.yml')) or {}; print(str('app_sql_probe' in (c.get('monitoring') or {})).lower())" 2>/dev/null || echo unknown)
+override production_app_sql_probe_guard = test "$(app_sql_probe_declared)" = "true" || { echo "ERROR: production wymaga monitoring.app_sql_probe w clusters/$(CLUSTER)/cluster.yml" >&2; exit 1; }
 
 # Backup jest DEKLARACJA klastra — dokladnie tak samo jak monitoring wyzej.
 # Honorowaly go SONDY (`SKIP: backup wylaczony w cluster.yml`), a RECEPTY nie:
@@ -119,9 +129,9 @@ galera-rebuild:  ## Przebuduj TYLKO wezly Galera+restore (zachowuje PMM i ProxyS
 	@test -n "$(GALERA_VMS)" || { echo "ERROR: nie wyznaczono wezlow z clusters/$(CLUSTER)/inventory.yml (grupy galera/restore)" >&2; exit 1; }
 	$(tf_dir_guard)
 	@test "$(CONFIRM)" = "yes" || (echo "Wymaga CONFIRM=yes (kasuje $(GALERA_VMS) w $(CLUSTER))"; exit 1)
-	@cd $(TF_DIR) && terraform init -input=false >/dev/null
-	CONFIRM_DESTROY=$(TF_DIR) terraform/pve-teardown.sh $(TF_DIR) $(GALERA_VMS)
-	cd $(TF_DIR) && terraform apply -auto-approve -parallelism=1
+	$(cluster_op) sh -ec '(cd "$$1"; terraform init -input=false >/dev/null); \
+	  CONFIRM_DESTROY="$$1" terraform/pve-teardown.sh "$$@"; \
+	  cd "$$1"; terraform apply -auto-approve -parallelism=1' sh "$(TF_DIR)" $(GALERA_VMS)
 
 # `infra-teardown` sprzata WYLACZNIE maszyny widziane przez `terraform output`
 # danego roota. Pula potrafi trzymac maszyny spoza stanu (postawione recznie,
@@ -142,8 +152,8 @@ infra-teardown:  ## Zniszcz VM klastra + posprzątaj sieroty ZFS (wymaga CONFIRM
 	@: "$${PROXMOX_VE_ENDPOINT:?Ustaw PROXMOX_VE_ENDPOINT}"
 	$(pve_auth_guard)
 	@test "$(CONFIRM)" = "yes" || (echo "Wymaga CONFIRM=yes (kasuje WSZYSTKIE VM klastra $(CLUSTER))"; exit 1)
-	@cd $(TF_DIR) && terraform init -input=false >/dev/null
-	CONFIRM_DESTROY=$(TF_DIR) terraform/pve-teardown.sh $(TF_DIR)
+	$(cluster_op) sh -ec '(cd "$$1"; terraform init -input=false >/dev/null); \
+	  CONFIRM_DESTROY="$$1" terraform/pve-teardown.sh "$$1"' sh "$(TF_DIR)"
 
 
 cluster-deregister:  ## Usuń obiekty PMM/Grafana/ProxySQL i konto MinIO klastra; zachowaj bucket (CONFIRM=yes)
@@ -364,8 +374,12 @@ platform-monitoring:  ## Zarejestruj wezly i eksportery warstwy wspolnej w PMM
 	@# w recepcie blokowal warstwe z monitoringiem prowadzonym osobno.
 	@: "$${PROXYSQL_ADMIN_PASSWORD:?Ustaw PROXYSQL_ADMIN_PASSWORD poza repozytorium}"
 	$(platform_guard)
+ifeq ($(maintenance_outer),yes)
+	@$(platform_op) $(submake)
+else
 	ansible-playbook playbooks/f11_pmm_agent.yml $(PLATFORM_OPTS)
 	ansible-playbook playbooks/f11_proxysql_metrics.yml $(PLATFORM_OPTS)
+endif
 
 # Po platform-monitoring: metryki swiezosci kopii trafiaja do textfile
 # collectora pmm-agenta na hoscie infra, ktorego wczesniej nie ma. Root MinIO
@@ -430,6 +444,9 @@ platform-monitor-rotate:  ## Rotuj globalne haslo monitora ProxySQL rotowanej pa
 			*) echo "ERROR: najemca '$$c' nie nalezy do rotowanej pary ($(PLATFORM_DIR)). Faza contract skasowalaby konto monitora, ktorego jego ProxySQL nadal uzywa. Najemcy tej pary: $(TENANTS_FOR_PLATFORM)" >&2; exit 1 ;; \
 		esac; \
 	done
+ifeq ($(maintenance_outer),yes)
+	@$(platform_op) $(submake)
+else
 	@echo "== faza 1/3 expand: $(TENANTS) =="
 	@for c in $(TENANTS); do \
 		echo "-- expand $$c"; \
@@ -449,6 +466,7 @@ platform-monitor-rotate:  ## Rotuj globalne haslo monitora ProxySQL rotowanej pa
 	@echo "       Ustaw PROXYSQL_MONITOR_USER na nowa nazwe i przenies"
 	@echo "       PROXYSQL_MONITOR_PASSWORD_NEXT do PROXYSQL_MONITOR_PASSWORD,"
 	@echo "       inaczej kolejny 'make platform-proxysql' cofnie pare do poprzedniej."
+endif
 
 platform-verify:  ## Sondy warstwy wspolnej: para ProxySQL, VIP, TLS endpointu, rejestracja w PMM
 	$(platform_guard)
@@ -484,6 +502,9 @@ fleet-state:  ## Co naprawde zyje: maszyny w puli, definicje w repo, wspolne end
 
 platform-build:  ## Cala warstwa wspolna jednym poleceniem: validate→deploy→firewall→infra→proxysql→endpoint→monitoring→alerts→sonda
 	$(platform_guard)
+ifeq ($(maintenance_outer),yes)
+	@$(platform_op) $(submake)
+else
 	$(MAKE) platform-validate PLATFORM=$(PLATFORM)
 	$(MAKE) platform-deploy PLATFORM=$(PLATFORM)
 	$(MAKE) platform-firewall PLATFORM=$(PLATFORM)
@@ -499,13 +520,18 @@ platform-build:  ## Cala warstwa wspolna jednym poleceniem: validate→deploy→
 	$(MAKE) platform-alerts PLATFORM=$(PLATFORM)
 	$(MAKE) platform-firewall-verify PLATFORM=$(PLATFORM)
 	$(MAKE) platform-verify PLATFORM=$(PLATFORM)
+endif
 
 cluster-build:  ## Caly klaster jednym poleceniem: validate→deploy→bootstrap→join→proxysql→monitoring→harden→warunkowe→bramka (CLUSTER+CONFIRM=yes)
 	$(cluster_guard)
+	@if [ "$(cluster_environment)" = "production" ]; then $(production_app_sql_probe_guard); fi
 	@# Sprzezenie seed->backup i mapa krokow warunkowych zyja w
 	@# tests/validation/gate-build.sh — Makefile zostaje orkiestracja.
 	@tests/validation/gate-build.sh preflight "$(cluster_environment)" "$(backup_enabled)" "$(BUILD_SKIP)" "$(EXISTING_DATA)"
 	@test "$(CONFIRM)" = "yes" || (echo "Wymaga CONFIRM=yes (bootstrap tworzy nowy Primary Component)"; exit 1)
+ifeq ($(maintenance_outer),yes)
+	@$(cluster_op) $(submake)
+else
 	$(MAKE) cluster-validate
 	$(MAKE) cluster-deploy
 	$(MAKE) cluster-bootstrap ANSIBLE_OPTS="$(ANSIBLE_OPTS) -e bootstrap_skip_existing_primary=true"
@@ -517,6 +543,7 @@ cluster-build:  ## Caly klaster jednym poleceniem: validate→deploy→bootstrap
 	@if [ "$(cluster_environment)" = "production" ]; then \
 	  $(MAKE) cluster-production-verify; \
 	else $(MAKE) lab-post-build-gate; fi
+endif
 
 cluster-discover:  ## F0 Discovery — zbierz fakty z hostów (read-only)
 	$(cluster_guard)
@@ -552,9 +579,13 @@ cluster-config-identity:  ## Wypchnij sam server.cnf (odblokowuje preflight po u
 cluster-deploy:  ## F2+F3 — instaluj pakiety + konfiguruj (idempotentny converge)
 	$(cluster_guard)
 	@: "$${SST_PASSWORD:?Ustaw SST_PASSWORD poza repozytorium}"
+ifeq ($(maintenance_outer),yes)
+	@$(cluster_op) $(submake)
+else
 	ansible-playbook playbooks/f2_install.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS)
 	ansible-playbook playbooks/site.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS)
 	ansible-playbook playbooks/firewall.yml $(CLUSTER_RUN) -e firewall_target_hosts=galera:restore $(ANSIBLE_OPTS)
+endif
 
 cluster-firewall:  ## Wymuś minimalną politykę firewalld według roli hosta
 	$(cluster_guard)
@@ -613,7 +644,7 @@ lab-endpoint-verify:  ## Zweryfikuj endpoint VIP ProxySQL (ISC-24/26)
 lab-failover-test:  ## F9 — test failover writera (ISC-27/28, lab-only, destrukcyjny)
 	$(cluster_guard)
 	@: "$${APP_DB_PASSWORD:?Ustaw APP_DB_PASSWORD poza repozytorium}"
-	$(TARGET_ENV) tests/lab/chaos-failover.py
+	$(TARGET_ENV) $(cluster_op) tests/lab/chaos-failover.py
 
 # Utrata CALEJ maszyny (sysrq b), nie tylko procesu bazy. Inna sciezka awarii:
 # maszyna znika bez zamkniecia gniazd, a po restarcie wraca i dolacza przez IST.
@@ -630,7 +661,7 @@ lab-failover-test:  ## F9 — test failover writera (ISC-27/28, lab-only, destru
 lab-failover-hard-test:  ## F9 — failover przy TWARDEJ utracie maszyny (sysrq, lab-only, destrukcyjny)
 	$(cluster_guard)
 	@: "$${APP_DB_PASSWORD:?Ustaw APP_DB_PASSWORD poza repozytorium}"
-	$(TARGET_ENV) FAILOVER_MODE=hard tests/lab/chaos-failover.py
+	$(TARGET_ENV) FAILOVER_MODE=hard $(cluster_op) tests/lab/chaos-failover.py
 
 # Rotacja materialu TLS bez przestoju, wg galera-security/reloading-tls-
 # certificates-without-downtime.md: atomowa podmiana plikow + FLUSH SSL per wezel
@@ -684,7 +715,7 @@ lab-app-degradation-test:  ## P2 quorum loss (destrukcyjny, wymaga CLUSTER i CON
 	  QUORUM_RUN_ID="$${QUORUM_RUN_ID}" \
 	  CONFIRM="$${CONFIRM}" \
 	  APP_QUORUM_ERROR_CONTRACT="$${APP_QUORUM_ERROR_CONTRACT:-degraded}" \
-	  tests/lab/chaos-app-degradation.py
+	  $(cluster_op) tests/lab/chaos-app-degradation.py
 
 # Caly pozostaly chaos celuje w Galere. Ta sprawdza WARSTWE POSREDNIA — ta, przez
 # ktora aplikacja faktycznie chodzi. Tryb `service` (domyslny) zabija sam proces
@@ -698,11 +729,11 @@ lab-proxysql-failover-test:  ## Awaria wezla ProxySQL — przelaczenie VIP, ciag
 	  PROXYSQL_FAILOVER_MODE="$${PROXYSQL_FAILOVER_MODE:-service}" \
 	  PROXYSQL_VMIDS="$${PROXYSQL_VMIDS:-}" \
 	  PROXMOX_VE_API_TOKEN="$${PROXMOX_VE_API_TOKEN:-}" \
-	  tests/lab/chaos-proxysql-failover.py
+	  $(cluster_op) tests/lab/chaos-proxysql-failover.py
 
 lab-split-brain-test:  ## F9 — test split-brain / partycji sieci (ISC-30, lab-only, destrukcyjny)
 	$(cluster_guard)
-	$(TARGET_ENV) tests/lab/chaos-split-brain.py
+	$(TARGET_ENV) $(cluster_op) tests/lab/chaos-split-brain.py
 
 verify-no-mass-restart:  ## F9 — statyczny guard: brak masowego restartu Galery (ISC-31)
 	python3 tests/validation/probe-no-mass-restart.py
@@ -807,7 +838,7 @@ lab-restore-verify:  ## F10 — zweryfikuj stan restore drill (ISC-36/37)
 lab-backup-impact:  ## F10 — backup pod obciążeniem nie degraduje writera (ISC-39, lab-only)
 	$(cluster_guard)
 	@: "$${APP_DB_PASSWORD:?Ustaw APP_DB_PASSWORD poza repozytorium}"
-	$(TARGET_ENV) tests/lab/backup-impact.py
+	$(TARGET_ENV) $(cluster_op) tests/lab/backup-impact.py
 
 cluster-harden:  ## F6 — hardening MariaDB: usuń anon/test, root localhost-only, least privilege
 	$(cluster_guard)
@@ -850,6 +881,7 @@ cluster-monitoring:  ## F11 — zarejestruj hosty i usługi w natywnym PMM Inven
 	set -e; \
 	: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"; \
 	: "$${PMM_MONITOR_PASSWORD:?Ustaw PMM_MONITOR_PASSWORD poza repozytorium}"; \
+	if [ "$(maintenance_outer)" = yes ]; then exec $(cluster_op) $(submake); fi; \
 	ansible-playbook playbooks/f11_node_exporter.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS); \
 	ansible-playbook playbooks/f11_pmm_agent.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS); \
 	ansible-playbook playbooks/f11_pmm_client.yml $(CLUSTER_RUN) $(ANSIBLE_OPTS); \
@@ -902,6 +934,9 @@ cluster-recover:  ## Cold recovery Galera: serialny stop + bezpieczny bootstrap 
 	$(cluster_guard)
 	@test "$(CONFIRM)" = "yes" || (echo "Wymaga CONFIRM=yes (cold recovery zatrzymuje caly klaster)"; exit 1)
 	@: "$${SST_PASSWORD:?Ustaw SST_PASSWORD poza repozytorium}"
+ifeq ($(maintenance_outer),yes)
+	@$(cluster_op) $(submake)
+else
 	@rm -f "$(RECOVER_STATE_FILE)" "$(RECOVER_NODE_FILE)" "$(RECOVER_NODE_FILE).tmp"
 	ansible-playbook playbooks/cluster_recover.yml $(CLUSTER_RUN) -e confirm=yes -e recover_state_file="$(RECOVER_STATE_FILE)" -e recover_run_id="$(RECOVER_RUN_ID)" $(if $(BOOTSTRAP_NODE),-e recover_bootstrap_node=$(BOOTSTRAP_NODE)) $(ANSIBLE_OPTS)
 	@python3 tests/validation/verify-recovery-state.py "$(RECOVER_STATE_FILE)" "$(RECOVER_RUN_ID)" "clusters/$(CLUSTER)/inventory.yml" > "$(RECOVER_NODE_FILE).tmp"
@@ -910,6 +945,7 @@ cluster-recover:  ## Cold recovery Galera: serialny stop + bezpieczny bootstrap 
 	$(MAKE) cluster-bootstrap ANSIBLE_OPTS="$(ANSIBLE_OPTS) -e bootstrap_node=$$(cat "$(RECOVER_NODE_FILE)") -e bootstrap_confirm_all_down=true"
 	$(MAKE) cluster-join ANSIBLE_OPTS="$(ANSIBLE_OPTS) -e join_bootstrap_node=$$(cat "$(RECOVER_NODE_FILE)")"
 	$(MAKE) cluster-health
+endif
 
 cluster-upgrade-plan:  ## F12 — wygeneruj read-only plan major upgrade (ISC-53/54/56)
 	$(cluster_guard)
@@ -953,7 +989,6 @@ cluster-remove-node-plan:  ## F13 — read-only plan usunięcia węzła Galera (
 
 cluster-remove-node:  ## F13 — usuń węzeł Galera (confirm-gated, wymaga NODE=<nazwa_wezla> CONFIRM=yes)
 	$(cluster_guard)
-	@: "$${PROXYSQL_ADMIN_PASSWORD:?Ustaw PROXYSQL_ADMIN_PASSWORD poza repozytorium}"
 	@: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"
 	@test "$(CONFIRM)" = "yes" || (echo "Wymaga CONFIRM=yes (destrukcyjne)"; exit 1)
 	@test -n "$(NODE)" || (echo "Ustaw NODE=<nazwa_wezla>"; exit 1)
@@ -980,8 +1015,12 @@ cluster-node-rejoin:  ## Skonfiguruj i dolacz JEDEN wezel po resecie (SST od zyw
 	@: "$${SST_PASSWORD:?Ustaw SST_PASSWORD poza repozytorium}"
 	@test -n "$(NODE)" || (echo "Ustaw NODE=<nazwa_wezla>"; exit 1)
 	@test -n "$(galera_rejoin_donor)" || (echo "ERROR: brak innego wezla galera w clusters/$(CLUSTER)/inventory.yml — nie ma dawcy SST" >&2; exit 1)
+ifeq ($(maintenance_outer),yes)
+	@$(cluster_op) $(submake)
+else
 	ansible-playbook playbooks/site.yml $(CLUSTER_RUN) --limit $(NODE) $(ANSIBLE_OPTS)
 	ansible-playbook playbooks/f5_join.yml $(CLUSTER_RUN) --limit $(NODE) -e join_bootstrap_node=$(galera_rejoin_donor) $(ANSIBLE_OPTS)
+endif
 
 cluster-alerts:  ## F15 — reguly alertowe ISC-47 (gdy monitoring.enabled)
 	$(cluster_guard)
@@ -995,9 +1034,10 @@ lab-gcache-verify:  ## F0/ISC-68 — zmierz write rate + weryfikuj gcache.size (
 
 # Production readiness is read-only: no second converge, app DDL, drill or load.
 .PHONY: cluster-production-verify
-cluster-production-verify:  ## Produkcyjna bramka stanu: TLS, Galera, backup, PMM; bez mutacji pomiarowych
+cluster-production-verify:  ## Produkcyjna bramka stanu: SQL przez VIP, TLS, Galera, backup, PMM; bez mutacji pomiarowych
 	$(cluster_guard)
 	@test "$(cluster_environment)" = "production" || { echo "ERROR: ten cel wymaga environment: production" >&2; exit 1; }
+	@$(production_app_sql_probe_guard)
 	@: "$${PMM_ADMIN_PASSWORD:?Ustaw PMM_ADMIN_PASSWORD poza repozytorium}"
 	python3 tests/validation/validate-cluster-schema.py clusters/$(CLUSTER)/cluster.yml clusters/schema/cluster.schema.json
 	$(TARGET_ENV) tests/lab/probe-galera-cluster.py
@@ -1007,8 +1047,9 @@ cluster-production-verify:  ## Produkcyjna bramka stanu: TLS, Galera, backup, PM
 	$(TARGET_ENV) tests/lab/probe-selinux.py
 	$(TARGET_ENV) tests/lab/probe-firewall.py
 	$(TARGET_ENV) tests/lab/probe-backup.py
-	$(TARGET_ENV) PMM_ADMIN_PASSWORD="$${PMM_ADMIN_PASSWORD}" tests/lab/probe-pmm-native.py
-	@echo "PASS: production readiness measured; restore drills, failure tests and capacity are separate evidence"
+	CLUSTER=$(CLUSTER) CLUSTER_CONFIG=clusters/$(CLUSTER)/cluster.yml CLUSTER_INVENTORY=clusters/$(CLUSTER)/inventory.yml \
+	  PMM_ADMIN_PASSWORD="$${PMM_ADMIN_PASSWORD}" tests/lab/probe-pmm-native.py
+	@echo "PASS: production readiness measured, including application SQL via VIP; restore drills, failure tests and capacity are separate evidence"
 
 # Jedno polecenie po zbudowaniu klastra: wszystkie sondy STANU USTALONEGO.
 # Kazda sonda jest fail-closed (tests/lab/_probe_common.py): brak odpowiedzi
@@ -1027,6 +1068,9 @@ lab-post-build-gate:  ## Bramka po budowie: wszystkie sondy stanu ustalonego, fa
 	@# sondy ponizej mierza stan JUZ PO nim. Odwrotna kolejnosc dawalaby zielone
 	@# swiatlo stanowi, ktorego nikt potem nie sprawdzil. CoP stawia ten warunek
 	@# bezwarunkowo, a repo mialo tu dziure mimo 501 testow jednostkowych.
+ifeq ($(maintenance_outer),yes)
+	@$(cluster_op) $(submake)
+else
 	$(TARGET_ENV) tests/lab/probe-idempotence.py
 	$(TARGET_ENV) tests/lab/probe-galera-cluster.py
 	$(TARGET_ENV) tests/lab/probe-proxysql.py
@@ -1100,3 +1144,4 @@ lab-post-build-gate:  ## Bramka po budowie: wszystkie sondy stanu ustalonego, fa
 # Stara v17 jest zarchiwizowana (docs/records/archives/).
 	$(TARGET_ENV) tests/lab/probe-gcache.py
 	@echo "PASS: brama po budowie — wszystkie sondy stanu ustalonego zmierzone i zielone (zaakceptowane wyjatki ISC-68 musza byc wypisane przy klastrze w ISA.md)"
+endif

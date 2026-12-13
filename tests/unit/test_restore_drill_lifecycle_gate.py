@@ -127,6 +127,8 @@ def state_reader(values):
             "logical_cluster": BASE.CLUSTER_CONFIG["cluster"]["name"],
             "backend": BASE.CLUSTER_CONFIG["backup"]["destination"],
         }
+        if name == "isa_tls_cert_expiry_unixtime" and values.get("isa_tls_monitoring_enabled"):
+            labels["tls_scope"] = "galera-proxysql"
         series = [
             {
                 "metric": labels,
@@ -295,6 +297,39 @@ class ProbeLifecycleVerdictTests(unittest.TestCase):
             with self.subTest(case=label):
                 failures, _ = verdict(config, values)
                 self.assertTrue(mentions(failures, metric), failures)
+
+    def test_tls_rejects_legacy_stale_wrong_owner_and_soon_expiring_samples(self):
+        config = declaration(schedule="disabled")
+        metric = "isa_tls_cert_expiry_unixtime"
+        for case in ("legacy", "stale", "wrong owner", "expiring", "nonfinite"):
+            with self.subTest(case=case):
+                values = healthy_values(restore_gate=0)
+                if case == "expiring":
+                    values[metric] = NOW + 30 * 86400 - 1
+                elif case == "nonfinite":
+                    values[metric] = float("inf")
+                reader = state_reader(values)
+                results, value = reader(metric)
+                if case == "legacy":
+                    del results[0]["metric"]["tls_scope"]
+                elif case == "stale":
+                    results[0]["value"][0] = PROBE_STARTED - 1
+                elif case == "wrong owner":
+                    results[0]["metric"]["node_name"] = "other-node"
+                failures = BASE.lifecycle_metric_failures(
+                    config, lambda name: (results, value) if name == metric else reader(name),
+                    NOW, PROBE_STARTED,
+                )
+                self.assertTrue(mentions(failures, "TLS cert expiry"), failures)
+
+    def test_disabled_tls_accepts_only_zero_and_requires_no_expiry_rule(self):
+        config = declaration(schedule="disabled", tls_mode="disabled")
+        values = healthy_values(restore_gate=0, tls_full=False)
+        self.assertEqual(verdict(config, values)[0], [])
+        values["isa_tls_cert_expiry_unixtime"] = NOW + 90 * 86400
+        self.assertTrue(mentions(verdict(config, values)[0], "TLS expiry"))
+        rules, _ = BASE.expected_alert_rule_uids(config, BASE.read_alerts_source())
+        self.assertFalse(any(uid.endswith("-tls-cert-expiring") for uid in rules))
 
     def test_cluster_without_backup_needs_neither_backup_nor_restore_evidence(self):
         config = declaration(backup_enabled=False, schedule=SCHEDULED)
@@ -609,6 +644,9 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
             "[defaults]\nretry_files_enabled = False\ninterpreter_python = auto_silent\n",
             encoding="utf-8",
         )
+        # The local Grafana server has no shared ProxySQL inventory.
+        shutil.copy(F15, self.root)
+        (self.root / "vars").symlink_to(F15.parent / "vars", target_is_directory=True)
         self.grafana = FakeGrafana()
         self.addCleanup(self.grafana.stop)
 
@@ -632,7 +670,7 @@ class F15RestoreRuleReconciliationTests(unittest.TestCase):
         return subprocess.run(
             [
                 ANSIBLE_PLAYBOOK,
-                str(F15),
+                str(self.root / F15.name),
                 "-i",
                 "localhost,",
                 "-c",

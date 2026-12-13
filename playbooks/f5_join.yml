@@ -165,7 +165,7 @@
   serial: 1
   max_fail_percentage: 0
   vars:
-    expected_cluster_size: 3
+    join_already_synced: "{{ node_state.rc == 0 and node_state.stdout is match('^wsrep_local_state\t4$') }}"
 
   tasks:
     - name: "Pomiń faktyczny węzeł Primary"
@@ -180,64 +180,58 @@
       changed_when: false
       failed_when: false
 
-    - name: "Pomiń jeśli węzeł już Synced"
-      ansible.builtin.meta: end_host
-      when: "'4' in (node_state.stdout | default(''))"
+    - name: "Przygotuj i uruchom węzeł, który nie jest jeszcze Synced"
+      when: not join_already_synced
+      block:
+        - name: "Wydrukuj adres klastra dla dołączającego węzła"
+          ansible.builtin.debug:
+            msg: "{{ inventory_hostname }} dołącza do klastra jako node {{ galera_node_idx }}"
 
-    - name: "Wydrukuj adres klastra dla dołączającego węzła"
-      ansible.builtin.debug:
-        msg: "{{ inventory_hostname }} dołącza do klastra jako node {{ galera_node_idx }}"
+        - name: "Katalog drop-in mariadb.service"
+          ansible.builtin.file:
+            path: /etc/systemd/system/mariadb.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
 
-    - name: "Katalog drop-in mariadb.service"
-      ansible.builtin.file:
-        path: /etc/systemd/system/mariadb.service.d
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
+        - name: "SST bywa dłuższy niż domyślny TimeoutStartSec — drop-in zapobiega zabiciu mariadbd przez systemd"
+          ansible.builtin.copy:
+            content: |
+              [Service]
+              TimeoutStartSec=infinity
+              LimitNOFILE=1048576
+              # Rekomendacja produkcyjna: OOMScoreAdjust=-800 chroni proces bazy
+              # przed ubiciem przez kernel OOM killer przed innymi procesami w tle.
+              OOMScoreAdjust=-800
+            dest: /etc/systemd/system/mariadb.service.d/timeoutstartsec.conf
+            owner: root
+            group: root
+            mode: "0644"
 
-    - name: "SST bywa dłuższy niż domyślny TimeoutStartSec — drop-in zapobiega zabiciu mariadbd przez systemd"
-      ansible.builtin.copy:
-        content: |
-          [Service]
-          TimeoutStartSec=infinity
-          LimitNOFILE=1048576
-          # Rekomendacja produkcyjna: OOMScoreAdjust=-800 chroni proces bazy
-          # przed ubiciem przez kernel OOM killer przed innymi procesami w tle.
-          OOMScoreAdjust=-800
-        dest: /etc/systemd/system/mariadb.service.d/timeoutstartsec.conf
-        owner: root
-        group: root
-        mode: "0644"
-
-    # `no_block: true` jest tu WARUNKIEM dzialania bramki ponizej, nie optymalizacja.
-    # Jednostka ma Type=notify, wiec dla systemd start konczy sie dopiero na
-    # "READY=1", a drop-in wylacza logike timeoutu (TimeoutStartSec=infinity).
-    # Blokujacy `state: started` przy zawieszonym SST NIE WRACA NIGDY, wiec bounded
-    # wait ponizej byl kodem nieosiagalnym: playbook wisial bez limitu i bez sladu.
-    # Dokumentacja modulu: "Do not synchronously wait for the requested operation
-    # to finish. Enqueued job will continue without Ansible blocking on its
-    # completion."
-    - name: "Uruchom MariaDB jako węzeł dołączający (start bez blokowania; deadline pilnuje playbook)"
-      ansible.builtin.systemd:
-        name: mariadb
-        state: started
-        enabled: true
-        daemon_reload: true
-        no_block: true
+        # ansible.builtin.systemd_service: no_block kolejkuje start bez oczekiwania
+        # na READY=1, którego TimeoutStartSec=infinity sam nie ogranicza.
+        - name: "Uruchom MariaDB jako węzeł dołączający (start bez blokowania; deadline pilnuje playbook)"
+          ansible.builtin.systemd_service:
+            name: mariadb
+            state: started
+            enabled: true
+            daemon_reload: true
+            no_block: true
 
     # JEDYNY wlasciciel deadline'u dolaczania. `until` jest z zalozenia dla zadan,
     # ktore po drodze padaja ("tasks that are likely to fail"), wiec pierwsze proby
     # bez socketu to poprawny stan przejsciowy — porazka pada dopiero po wyczerpaniu
     # `retries`. Domyslnie 360 x 5 s = 30 min.
     - name: "Dołączanie węzła z jawnym oknem czasowym"
+      when: not join_already_synced
       block:
         - name: "Czekaj na osiągnięcie stanu Synced (SST dużej bazy trwa od minut do godzin)"
           ansible.builtin.shell: >
             mariadb --socket=/var/lib/mysql/mysql.sock -N -B -e
             "SHOW STATUS WHERE Variable_name='wsrep_local_state'" 2>/dev/null
           register: join_state
-          until: "'4' in (join_state.stdout | default(''))"
+          until: join_state.rc == 0 and join_state.stdout is match('^wsrep_local_state\t4$')
           retries: "{{ galera_join_wait_retries | default(360) | int }}"
           delay: 5
           changed_when: false
@@ -287,24 +281,24 @@
     # niezmiennika: `size >= galera_node_idx` (klaster rosnie stopniowo, wiec
     # przy dolaczaniu drugiego z trzech wezlow pelny rozmiar jeszcze nie istnieje).
     # Podstawienie helpera zamienioby dzialajaca brame w taka, ktora zawsze pada.
-    - name: "Weryfikuj rozmiar i stan klastra po dołączeniu"
+    - name: "Weryfikuj rozmiar i stan klastra również na węźle już Synced"
       ansible.builtin.shell: >
         mariadb --socket=/var/lib/mysql/mysql.sock -N -B -e
         "SHOW STATUS WHERE Variable_name IN
-        ('wsrep_cluster_status','wsrep_ready','wsrep_cluster_size')" 2>/dev/null
+        ('wsrep_local_state','wsrep_cluster_status','wsrep_ready','wsrep_cluster_size')" 2>/dev/null
       register: cluster_state_after
       changed_when: false
 
     - name: "Potwierdź dołączenie (Synced + Primary + ready + rozmiar)"
+      vars:
+        join_cluster_size: "{{ cluster_state_after.stdout | regex_findall('(?m)^wsrep_cluster_size\t([0-9]+)$') | first | default(0) | int }}"
       ansible.builtin.assert:
         that:
-          - "'4' in (join_state.stdout | default(''))"
-          - cluster_state_after.stdout is search('wsrep_cluster_status\tPrimary')
-          - cluster_state_after.stdout is search('wsrep_ready\tON')
-          - cluster_state_after.stdout | regex_search('wsrep_cluster_size\t(\d+)', '\\1') | first | int >= galera_node_idx | int
+          - cluster_state_after.stdout is search('(?m)^wsrep_local_state\t4$')
+          - cluster_state_after.stdout is search('(?m)^wsrep_cluster_status\tPrimary$')
+          - cluster_state_after.stdout is search('(?m)^wsrep_ready\tON$')
+          - join_cluster_size | int >= galera_node_idx | int
         fail_msg: >
           {{ inventory_hostname }} nie osiągnął stanu Synced/Primary/ready lub rozmiar klastra
-          jest niepoprawny: state={{ join_state.stdout }}, cluster={{ cluster_state_after.stdout }}
-        success_msg: "{{ inventory_hostname }} dołączył do klastra (Synced, Primary, ready, size={{ cluster_state_after.stdout | regex_search('wsrep_cluster_size\t(\\d+)', '\\1') | first }})"
-
-  handlers: []
+          jest niepoprawny: {{ cluster_state_after.stdout }}
+        success_msg: "{{ inventory_hostname }} jest Synced, Primary i ready (size={{ join_cluster_size }})"

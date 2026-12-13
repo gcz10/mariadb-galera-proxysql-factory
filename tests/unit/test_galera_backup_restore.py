@@ -5,7 +5,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -209,6 +211,99 @@ class GaleraBackupRestoreTests(unittest.TestCase):
             state = json.loads((cluster_dir / "state.json").read_text(encoding="utf-8"))
             self.assertIn("unmount failed", state["last_failure"]["error_message"])
             self.assertIn("another cluster", state["last_failure"]["error_message"])
+
+    def test_restore_refuses_low_capacity_without_destroying_existing_datadir(self):
+        for case, message in (
+            ("download", "restore download and decryption"),
+            ("decrypt", "restore decryption"),
+            ("shared", "restore extraction and copy-back on shared staging/target filesystem"),
+            ("separate", "restore copy-back"),
+            ("copy-back", "restore copy-back"),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                cluster = "claude-r10b"
+                generation = f"galera-{cluster}-20260701-020000"
+                key = "fixture-encryption-key"
+                mount = root / "storage"
+                datadir = root / "datadir"
+                staging = root / "staging"
+                datadir.mkdir()
+                old_data = datadir / "ibdata1"
+                old_data.write_bytes(b"old datadir")
+                config = root / "config.json"
+                config.write_text(json.dumps({
+                    "format_version": 1, "cluster_name": cluster, "local_role": "restore",
+                    "paths": {
+                        "install_root": str(root), "cluster_dir": str(root / "state"),
+                        "datadir": str(datadir), "staging_root": str(staging),
+                        "socket": str(root / "db.sock"), "metric_file": str(root / "unused.prom"),
+                    },
+                    "backend": {"type": "filesystem", "mount_point": str(mount)},
+                }))
+                secrets = root / "secrets.env"
+                secrets.write_text(f'GALERA_BACKUP_ENCRYPTION_KEY="{key}"\n')
+                secrets.chmod(0o600)
+                chosen = mount / cluster / generation
+                chosen.mkdir(parents=True)
+                plaintext = root / "backup.tar"
+                table = root / "table.ibd"
+                table.write_bytes(b"\0" * (256 * 1024))
+                # Compressed legacy-style archives can have an extracted footprint
+                # much larger than the encrypted payload or the decrypted tar.
+                with tarfile.open(plaintext, "w:gz") as archive:
+                    archive.add(table, arcname=table.name)
+                payload = chosen / "backup.tar.enc"
+                encrypt_payload(plaintext, payload, key)
+                encrypted_sha = hashlib.sha256(payload.read_bytes()).hexdigest()
+                (chosen / "backup.sha256").write_text(f"{encrypted_sha}  backup.tar.enc\n")
+                (chosen / "metadata.json").write_text(json.dumps({
+                    "cluster_name": cluster, "backup_name": generation, "created_unixtime": 1000,
+                    "format_version": FORMAT_VERSION,
+                    "encrypted_sha256": encrypted_sha, "encrypted_size_bytes": payload.stat().st_size,
+                    "plaintext_sha256": hashlib.sha256(plaintext.read_bytes()).hexdigest(),
+                }))
+
+                def capacity(path):
+                    free_kib = 1024
+                    if case == "download":
+                        free_kib = 0
+                    elif case == "decrypt" and (path / "backup.tar.enc").exists():
+                        free_kib = 0
+                    elif case == "shared":
+                        # Enough for either 256 KiB copy alone, but not both.
+                        free_kib = 350
+                    elif path == datadir:
+                        if case == "separate" or (
+                            case == "copy-back" and any(staging.glob("*/extracted/table.ibd"))
+                        ):
+                            free_kib = 32
+                    return SimpleNamespace(f_frsize=4096, f_bavail=free_kib // 4)
+
+                real_space = restore.filesystem_space
+
+                def separate_target(path):
+                    space = real_space(path)
+                    return replace(space, device=space.device + 1) if path == datadir else space
+
+                with (
+                    patch.object(FilesystemBackend, "_get_mount_info", return_value={"target": str(mount)}),
+                    patch("os.statvfs", side_effect=capacity),
+                    patch.object(restore, "filesystem_space", side_effect=separate_target if case == "separate" else real_space),
+                    patch.object(restore.shutil, "copy2", wraps=restore.shutil.copy2) as copy_file,
+                    patch.object(restore, "decrypt_payload", wraps=restore.decrypt_payload) as decrypt,
+                    patch.object(restore, "CommandRunner") as commands,
+                ):
+                    with self.assertRaisesRegex(pipeline.BackupError, message) as ctx:
+                        pipeline.run_restore(config, secrets, cluster, True, backup_name=generation)
+                    self.assertEqual(ctx.exception.code, "E_STORAGE")
+                if case == "download":
+                    copy_file.assert_not_called()
+                if case in ("download", "decrypt"):
+                    decrypt.assert_not_called()
+                commands.return_value.run.assert_not_called()
+                self.assertEqual(old_data.read_bytes(), b"old datadir")
+                self.assertEqual(list(staging.iterdir()), [])
 
     def test_selected_restore_ignores_unreadable_newest_and_preserves_drill_evidence(self):
         cluster = "claude-r10b"

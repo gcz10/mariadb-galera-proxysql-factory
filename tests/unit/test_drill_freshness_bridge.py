@@ -599,6 +599,7 @@ class TestAbsentMarkerDoesNotEraseAFreshDrill(unittest.TestCase):
         cfg_path.write_text(json.dumps(self._config(td_path)), encoding="utf-8")
         env_path.write_text(secrets, encoding="utf-8")
         os.chmod(env_path, 0o600)
+        (td_path / "datadir").mkdir()
 
         galera_vars = {
             "wsrep_local_state_comment": "Synced",
@@ -618,6 +619,10 @@ class TestAbsentMarkerDoesNotEraseAFreshDrill(unittest.TestCase):
         )
         fake_backend.read_drill_marker.return_value = marker
 
+        def fake_backup(work_dir, *_args):
+            (work_dir / "raw").mkdir()
+            return "uuid-1", "100", "11.4.12"
+
         def fake_exec(cmd, env=None, cwd=None, timeout=None):
             for index, argument in enumerate(cmd):
                 if argument == "-out" and index + 1 < len(cmd):
@@ -630,7 +635,7 @@ class TestAbsentMarkerDoesNotEraseAFreshDrill(unittest.TestCase):
                     with patch.object(backup, "query_galera_vars", return_value=galera_vars):
                         with patch.object(backup, "get_storage_backend", return_value=fake_backend):
                             with patch.object(
-                                backup, "perform_physical_backup", return_value=("uuid-1", "100", "11.4.12")
+                                backup, "perform_physical_backup", side_effect=fake_backup
                             ):
                                 with patch.object(backup, "run_retention"):
                                     with patch.object(

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Verify that the lab cluster is registered in PMM's native inventory."""
+"""Verify the cluster's native PMM inventory, metrics and alerting."""
 
+import math
 import os
 import re
 import sys
@@ -128,6 +129,11 @@ RESTORE_DRILL_METRICS = (
 )
 RESTORE_DRILL_STATE = "restore_drill"
 
+APP_SQL_SUCCESS = "isa_app_sql_probe_success"
+APP_SQL_LAST_ATTEMPT = "isa_app_sql_probe_last_attempt_unixtime"
+# Same freshness budget as the application SQL alert.
+APP_SQL_MAX_AGE_SECONDS = 180
+
 
 def restore_drill_enabled(cluster_config):
     """Czy swiezosc restore drill jest WYMAGANA — jeden predykat calej sondy.
@@ -203,8 +209,13 @@ def state_metric_queries(cluster_config):
     selector = f'cluster="{cluster}"'
     queries = {
         name: quote(f"{name}{{{selector}}}")
-        for name in (*config_metrics, *backup_metrics, "isa_tls_cert_expiry_unixtime")
+        for name in (*config_metrics, *backup_metrics)
     }
+    # Stara seria mierzyła tylko pierwszy liść, więc nie dowodzi pokrycia.
+    scope = "galera-proxysql" if config_metrics["isa_tls_monitoring_enabled"] else ""
+    queries["isa_tls_cert_expiry_unixtime"] = quote(
+        f'isa_tls_cert_expiry_unixtime{{{selector},tls_scope="{scope}"}}'
+    )
     if restore_enabled:
         sources = "|".join(RESTORE_DRILL_METRICS)
         queries[RESTORE_DRILL_STATE] = quote(
@@ -295,6 +306,77 @@ def wait_for_fresh_metrics(queries, started_at, timeout=90):
                 pending = True
         if not pending or time.monotonic() >= deadline:
             return latest
+        time.sleep(2)
+
+
+def app_sql_probe_failure(cluster, host, probe_started, *, timeout=90):
+    """Require the latest app-attempt pair from one scrape, not alert state."""
+    service = f"{cluster}-app-sql-probe"
+    expected_labels = {
+        "cluster": cluster, "service_name": service,
+        "probe_cluster": cluster, "probe_host": host,
+    }
+    context = f"application SQL via VIP ({service} on {host})"
+    # A range selector returns original scrape timestamps. Request both gauges
+    # together and never combine a newer attempt time with an older success.
+    query = quote(
+        f'{{__name__=~"{APP_SQL_SUCCESS}|{APP_SQL_LAST_ATTEMPT}",'
+        f'service_name="{service}"}}[{APP_SQL_MAX_AGE_SECONDS}s]'
+    )
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            response = get_json(f"/prometheus/api/v1/query?query={query}")
+            data = response["data"]
+            results = data["result"]
+            if (response["status"] != "success" or data["resultType"] != "matrix"
+                    or not isinstance(results, list)):
+                return f"{context}: invalid PMM response"
+            if response.get("isPartial"):
+                return f"{context}: incomplete PMM response"
+
+            samples = {}
+            for series in results:
+                labels = series["metric"]
+                name = labels["__name__"]
+                if name not in (APP_SQL_SUCCESS, APP_SQL_LAST_ATTEMPT) or name in samples:
+                    return f"{context}: unexpected or ambiguous metric series ({name})"
+                if any(labels.get(key) != value for key, value in expected_labels.items()):
+                    return f"{context}: unexpected cluster or probe labels ({name})"
+                timestamp, value = series["values"][-1]
+                samples[name] = (labels, float(timestamp), float(value))
+        except (OSError, RuntimeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+            return f"{context}: PMM query failed or returned invalid samples"
+
+        if len(samples) == 2:
+            success_labels, scrape_at, success = samples[APP_SQL_SUCCESS]
+            attempt_labels, attempt_scrape_at, attempted_at = samples[APP_SQL_LAST_ATTEMPT]
+            if (
+                scrape_at != attempt_scrape_at
+                or success_labels.keys() != attempt_labels.keys()
+                or any(
+                    attempt_labels[key] != value
+                    for key, value in success_labels.items()
+                    if key != "__name__"
+                )
+            ):
+                return f"{context}: success and last attempt are not from the same scrape"
+
+            now = time.time()
+            if not 0 < scrape_at <= now:
+                return f"{context}: invalid or future PMM scrape time ({scrape_at})"
+            if scrape_at >= probe_started:
+                if not 0 < attempted_at <= scrape_at:
+                    return f"{context}: missing, invalid or future last attempt ({attempted_at})"
+                age = now - attempted_at
+                if age > APP_SQL_MAX_AGE_SECONDS:
+                    return f"{context}: last SQL attempt is stale ({age:.1f}s old)"
+                if success != 1:
+                    return f"{context}: last SQL attempt did not succeed (success={success})"
+                return None
+
+        if time.monotonic() >= deadline:
+            return f"{context}: no complete pair scraped since verification started"
         time.sleep(2)
 
 
@@ -452,27 +534,39 @@ def lifecycle_metric_failures(cluster_config, state_value, now, probe_started):
             failures,
         )
 
-    # TLS cert expiry — 0 when disabled, future epoch when full.
+    # galera[0] publishes one aggregate, never a service on the shared proxies.
     results, value = state_value("isa_tls_cert_expiry_unixtime")
+    current = (
+        len(results) == 1
+        and results[0]["metric"].get("node_name") == FIRST_GALERA_NODE
+        and float(results[0]["value"][0]) >= probe_started
+    )
     if tls_mode != "full":
         check(
-            len(results) == 1
-            and results[0]["metric"].get("node_name") == FIRST_GALERA_NODE
-            and value == 0
-            and float(results[0]["value"][0]) >= probe_started,
-            f"unexpected non-zero TLS expiry in disabled mode: {results}",
+            current and value == 0 and not results[0]["metric"].get("tls_scope"),
+            f"unexpected TLS expiry in disabled mode: {results}",
             failures,
         )
     else:
         check(
-            len(results) == 1 and value and value > now,
-            f"TLS cert expiry not a future epoch in full mode: {results}",
+            current
+            and results[0]["metric"].get("tls_scope") == "galera-proxysql"
+            and value is not None and math.isfinite(value)
+            and value - now >= 30 * 86400,
+            f"TLS cert expiry missing, incomplete or less than 30 days away: {results}",
             failures,
         )
     return failures
 
 
 def main():
+    app_probe = CLUSTER_CONFIG["monitoring"].get("app_sql_probe")
+    if ENVIRONMENT == "production" and (not MONITORING_ENABLED or not app_probe):
+        print(
+            "FAIL: production requires enabled monitoring and monitoring.app_sql_probe",
+            file=sys.stderr,
+        )
+        return 1
     # Klaster moze nie byc rejestrowany w PMM: bywa deweloperski albo obserwowany
     # innym systemem. Bez tego sonda oblewala go za brak rejestracji, ktorej nikt
     # nie obiecal, i klaster nigdy nie przechodzil bramki po budowie.
@@ -1151,6 +1245,10 @@ def main():
     )
 
 
+
+    if ENVIRONMENT == "production":
+        app_sql_failure = app_sql_probe_failure(CLUSTER, app_probe["host"], probe_started)
+        check(app_sql_failure is None, app_sql_failure, failures)
 
     if failures:
         for failure in failures:

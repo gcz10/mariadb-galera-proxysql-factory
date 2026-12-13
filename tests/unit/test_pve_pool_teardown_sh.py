@@ -85,10 +85,18 @@ if any("/tasks/" in a and "/status" in a for a in argv):
     sys.exit(0)
 
 if any("/qemu/9999" in a for a in argv):
-    if "DELETE" in argv:
+    stop = os.environ["CURL_LOG"] + ".stop"
+    if any(a.endswith("/status/current") for a in argv):
+        key = "POWER_AFTER_STOP" if os.path.exists(stop) else "POWER_BEFORE_STOP"
+        print(json.dumps({"data": {"status": os.environ.get(key, "stopped")}}))
+    elif any(a.endswith("/status/stop") for a in argv):
+        with open(stop, "w"):
+            pass
+        print(json.dumps({"data": os.environ.get("STOP_UPID", "UPID:pve:stop")}))
+    elif "DELETE" in argv:
         print(json.dumps({"data": os.environ.get("DELETE_UPID", "UPID:pve:pending")}))
     else:
-        print(json.dumps({"data": "UPID:pve:stop"}))
+        sys.exit("unexpected VM request")
     sys.exit(0)
 
 print(json.dumps({"data": "UPID:pve:other"}))
@@ -251,6 +259,58 @@ class PoolTeardownContractTests(unittest.TestCase):
         self.assertIn("skasowana", proc.stdout)
         deletes = [c for c in calls if "DELETE" in c]
         self.assertEqual(len(deletes), 1, deletes)
+
+    def test_orphan_started_after_report_is_stopped_and_verified_before_delete(self):
+        self.harness = PoolTeardownHarness(FAKE_TERRAFORM_OK)
+        proc, calls = self.harness.run({
+            "CONFIRM_POOL": "claude-isa",
+            "POWER_BEFORE_STOP": "running",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        vm_calls = [c[-1].split("/nodes/pve/", 1)[1] for c in calls
+                    if "/qemu/9999" in c[-1] or "/tasks/" in c[-1]]
+        self.assertEqual(vm_calls, [
+            "qemu/9999/status/current",
+            "qemu/9999/status/stop",
+            "tasks/UPID%3Apve%3Astop/status",
+            "qemu/9999/status/current",
+            "qemu/9999?purge=1&destroy-unreferenced-disks=1",
+            "tasks/UPID%3Apve%3Apending/status",
+        ])
+
+    def test_stop_without_task_confirmation_forbids_delete(self):
+        self.harness = PoolTeardownHarness(FAKE_TERRAFORM_OK)
+        proc, calls = self.harness.run({
+            "CONFIRM_POOL": "claude-isa", "POWER_BEFORE_STOP": "running", "STOP_UPID": "",
+        })
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual([c for c in calls if "DELETE" in c], [])
+
+    def test_failed_stop_task_forbids_delete(self):
+        self.harness = PoolTeardownHarness(FAKE_TERRAFORM_OK)
+        proc, calls = self.harness.run({
+            "CONFIRM_POOL": "claude-isa", "POWER_BEFORE_STOP": "running",
+            "TASK_EXITSTATUS": "ERR-stop-failed",
+        })
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual([c for c in calls if "DELETE" in c], [])
+
+    def test_orphan_running_after_stop_forbids_delete(self):
+        self.harness = PoolTeardownHarness(FAKE_TERRAFORM_OK)
+        proc, calls = self.harness.run({
+            "CONFIRM_POOL": "claude-isa", "POWER_BEFORE_STOP": "running",
+            "POWER_AFTER_STOP": "running",
+        })
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual([c for c in calls if "DELETE" in c], [])
+
+    def test_unknown_power_state_forbids_stop_and_delete(self):
+        self.harness = PoolTeardownHarness(FAKE_TERRAFORM_OK)
+        proc, calls = self.harness.run({
+            "CONFIRM_POOL": "claude-isa", "POWER_BEFORE_STOP": "",
+        })
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual([c for c in calls if "POST" in c or "DELETE" in c], [])
 
     def test_unreadable_revalidation_refuses_to_delete(self):
         """Nieparsowalna odpowiedz API przy rewalidacji: nie wiemy, co kasujemy

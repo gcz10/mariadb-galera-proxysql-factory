@@ -89,9 +89,7 @@
         health_retries: 3
 
     - name: "ISC-50: restartuj MariaDB przez systemd"
-      ansible.builtin.systemd_service:
-        name: mariadb
-        state: restarted
+      ansible.builtin.include_tasks: tasks/restart_mariadb.yml
 
     - name: "ISC-51: czekaj na socket MariaDB (wydłużony timeout na wypadek SST/IST)"
       ansible.builtin.wait_for:
@@ -131,9 +129,7 @@
         health_retries: 3
 
     - name: "ISC-50: restartuj MariaDB writera przez systemd"
-      ansible.builtin.systemd_service:
-        name: mariadb
-        state: restarted
+      ansible.builtin.include_tasks: tasks/restart_mariadb.yml
 
     - name: "ISC-51: czekaj na socket MariaDB writera (wydłużony timeout na wypadek SST/IST)"
       ansible.builtin.wait_for:

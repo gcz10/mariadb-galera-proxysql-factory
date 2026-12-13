@@ -6,7 +6,7 @@
 #
 # Struktura: prawdziwe playe na docelowych hostach (NIE zagnieżdżony `ansible` ad-hoc
 # z localhost — to robiło hasło admina ProxySQL widocznym w argv procesu shella).
-# Sekrety: ProxySQL admin przez MYSQL_PWD (env, nie argv); PMM przez uri.url_password.
+# Sekrety: ProxySQL admin przez /etc/proxysql/admin-check.cnf; PMM przez uri.url_password.
 
 # === Play 0: walidacja wejścia + quorum guard ===
 - name: "F13 — walidacja + strażnik quorum"
@@ -133,6 +133,25 @@
           ponownie: make cluster-remove-node-plan CLUSTER={{ cluster.name }} NODE={{ node }}.
 
 
+# --limit działa osobno na każdy play. Bez tej bramy może pominąć zarówno
+# lokalny plan, jak i część lub całość grupy ProxySQL, ale nadal wykonać stop.
+- name: "F13 — wymagaj pełnego zakresu operacji przed zmianami"
+  hosts: localhost:galera:proxysql
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: "Nie pozwól pominąć kontrolera, węzłów Galera ani instancji ProxySQL"
+      vars:
+        f13_required_hosts: "{{ ['localhost'] + groups.get('galera', []) + groups.get('proxysql', []) }}"
+      ansible.builtin.assert:
+        that:
+          - groups.get('proxysql', []) | length > 0
+          - f13_required_hosts | difference(ansible_play_hosts_all) | length == 0
+        fail_msg: >-
+          Remove-node wymaga localhost, wszystkich węzłów Galera i niepustej grupy ProxySQL.
+          Wyłącz --limit pomijający wymagane hosty: {{ f13_required_hosts | difference(ansible_play_hosts_all) | sort | join(', ') }}.
+      run_once: true
+
 # === Play 1: drain + usuń węzeł z ProxySQL hostgroups ===
 - name: "F13 — usuń węzeł z ProxySQL hostgroups (drain + delete)"
   hosts: proxysql
@@ -142,49 +161,86 @@
   max_fail_percentage: 0
   any_errors_fatal: true
   vars:
-    proxysql_admin_password: "{{ lookup('ansible.builtin.env', 'PROXYSQL_ADMIN_PASSWORD') }}"
-  environment:
-    MYSQL_PWD: "{{ proxysql_admin_password }}"
-
+    f13_target_ip: "{{ hostvars[node].galera_node_address }}"
+    f13_admin_cli:
+      - mariadb
+      - --defaults-extra-file=/etc/proxysql/admin-check.cnf
+      - --connect-timeout=2
+      - -h127.0.0.1
+      - -P6032
+      - -uadmin
+      - -N
+      - -B
+    f13_runtime_query: >-
+      SELECT COUNT(*), COUNT(*) - COUNT(CASE WHEN status = 'OFFLINE_SOFT' THEN 1 END)
+      FROM runtime_mysql_servers WHERE hostname='{{ f13_target_ip }}'
   tasks:
-    - name: "Wymagaj PROXYSQL_ADMIN_PASSWORD"
+    - name: "Odczytaj tożsamość administratora ProxySQL"
+      ansible.builtin.stat:
+        path: /etc/proxysql/admin-check.cnf
+      register: f13_admin_identity
+
+    - name: "Blokuj drain bez tożsamości administratora na tej instancji"
       ansible.builtin.assert:
-        that: [proxysql_admin_password | length >= (isa_min_secret_length | default(12))]
-        fail_msg: "Ustaw PROXYSQL_ADMIN_PASSWORD poza repozytorium."
+        that: [f13_admin_identity.stat.exists]
+        fail_msg: >-
+          Brak /etc/proxysql/admin-check.cnf na {{ inventory_hostname }}.
+          Wdróż tożsamość administratora przez make platform-proxysql.
 
-    - name: "Drain: przestaw backend w stan OFFLINE_SOFT (brak nowych połączeń)"
-      ansible.builtin.shell: >-
-        mariadb -h127.0.0.1 -P6032 -uadmin -N -B -e
-        "UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname='{{ hostvars[node].galera_node_address }}';
-         LOAD MYSQL SERVERS TO RUNTIME;"
-      changed_when: true
-      no_log: true
-
-    - name: "Drain: czekaj na zakończenie aktywnych połączeń do usuwanego węzła"
+    - name: "Sprawdź rejestrację usuwanego węzła w konfiguracji ProxySQL"
       ansible.builtin.command:
-        argv:
-          - mariadb
-          - -h127.0.0.1
-          - -P6032
-          - -uadmin
-          - -N
-          - -B
-          - -e
-          - "SELECT COALESCE(SUM(ConnUsed), 0) FROM stats_mysql_connection_pool WHERE srv_host='{{ hostvars[node].galera_node_address }}'"
+        argv: "{{ f13_admin_cli }}"
+        stdin: "SELECT COUNT(*) FROM mysql_servers WHERE hostname='{{ f13_target_ip }}'"
+      register: f13_backend_config
+      changed_when: false
+
+    - name: "Blokuj drain niezarejestrowanego backendu"
+      ansible.builtin.assert:
+        that:
+          - f13_backend_config.stdout is match('^[1-9][0-9]*$')
+        fail_msg: "{{ inventory_hostname }}: brak dowodu rejestracji {{ f13_target_ip }} w mysql_servers."
+
+    - name: "Drain: ustaw OFFLINE_SOFT i potwierdź wszystkie wpisy w runtime"
+      ansible.builtin.command:
+        argv: "{{ f13_admin_cli }}"
+        stdin: >-
+          UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostname='{{ f13_target_ip }}';
+          LOAD MYSQL SERVERS TO RUNTIME;
+          {{ f13_runtime_query }}
+      register: f13_drain_runtime
+      until: f13_drain_runtime.rc == 0 and f13_drain_runtime.stdout is match('^[1-9][0-9]*\t0$')
+      retries: 12
+      delay: 5
+      changed_when: true
+
+    # Ponownie sprawdź runtime: stan mógł się zmienić podczas opróżniania puli.
+    # COUNT(*), SUM zamiast COALESCE(SUM,0): brak wierszy to nie dowód zera.
+    - name: "Drain: czekaj na potwierdzone zero aktywnych połączeń w runtime"
+      ansible.builtin.command:
+        argv: "{{ f13_admin_cli }}"
+        stdin: >-
+          {{ f13_runtime_query }};
+          SELECT COUNT(*), SUM(ConnUsed) FROM stats_mysql_connection_pool WHERE srv_host='{{ f13_target_ip }}'
       register: f13_drain_conns
-      until: (f13_drain_conns.stdout | trim | int) == 0
+      until: >-
+        f13_drain_conns.rc == 0 and
+        f13_drain_conns.stdout is match('^[1-9][0-9]*\t0\n[1-9][0-9]*\t0$')
       retries: "{{ f13_drain_retries | default(30) | int }}"
       delay: 2
       changed_when: false
-      no_log: true
 
     - name: "Usuń backend usuwanego węzła z ProxySQL"
-      ansible.builtin.shell: >-
-        mariadb -h127.0.0.1 -P6032 -uadmin -N -B -e
-        "DELETE FROM mysql_servers WHERE hostname='{{ hostvars[node].galera_node_address }}';
-         LOAD MYSQL SERVERS TO RUNTIME; SAVE MYSQL SERVERS TO DISK;"
+      ansible.builtin.command:
+        argv: "{{ f13_admin_cli }}"
+        stdin: >-
+          DELETE FROM mysql_servers WHERE hostname='{{ f13_target_ip }}';
+          LOAD MYSQL SERVERS TO RUNTIME; SAVE MYSQL SERVERS TO DISK
       changed_when: true
-      no_log: true
+
+    - name: "Zapisz potwierdzenie drain i usunięcia na tej instancji"
+      ansible.builtin.set_fact:
+        f13_drained_node: "{{ node }}"
+
 # === Play 2: usuń usługi węzła z PMM Inventory (uri, nie curl z hasłem w argv) ===
 - name: "F13 — usuń usługi węzła z PMM Inventory"
   hosts: localhost
@@ -223,16 +279,28 @@
       register: pmm_services
       no_log: true
 
-    - name: "Service ID wszystkich typów usług węzła do usunięcia"
+    # Tylko rejestracje Galery z roles/pmm (agentless i agent lokalny).
+    # Nazwa musi pasować w całości, a obecna etykieta nie może wskazywać innego klastra.
+    - name: "Wyznacz ID usług PMM usuwanego węzła Galera"
+      vars:
+        f13_pmm_node_name: "{{ pmm_cluster_name }}-{{ node }}"
+        f13_pmm_candidates: >-
+          {{
+            (pmm_services.json.mysql | default([])
+             | selectattr('service_name', 'defined')
+             | selectattr('service_name', 'in', [f13_pmm_node_name ~ '-mysql', f13_pmm_node_name ~ '-mysql-agent'])
+             | list)
+            + (pmm_services.json.external | default([])
+               | selectattr('service_name', 'defined')
+               | selectattr('service_name', 'equalto', f13_pmm_node_name ~ '-node-exporter')
+               | list)
+          }}
       ansible.builtin.set_fact:
         f13_pmm_service_ids: >-
           {{
-            pmm_services.json
-            | dict2items
-            | map(attribute='value')
-            | flatten
-            | selectattr('service_name', 'defined')
-            | selectattr('service_name', 'search', pmm_cluster_name ~ '-' ~ node)
+            ((f13_pmm_candidates | rejectattr('cluster', 'defined') | list)
+             + (f13_pmm_candidates | selectattr('cluster', 'defined')
+                | selectattr('cluster', 'equalto', pmm_cluster_name) | list))
             | map(attribute='service_id')
             | list
           }}
@@ -251,12 +319,23 @@
 
 # === Play 3: zatrzymaj mariadbd na usuwanym węźle ===
 - name: "F13 — stop mariadbd na usuwanym węźle"
-  hosts: "{{ node | default('localhost') }}"
+  hosts: '{{ node | default("__NIE_ZDEFINIOWANO_node__") }}:&galera'
   become: true
-  gather_facts: true
+  gather_facts: false
+  serial: 1
   any_errors_fatal: true
 
   tasks:
+    - name: "Wymagaj potwierdzenia zakończenia drain na każdej instancji ProxySQL"
+      ansible.builtin.assert:
+        that:
+          - groups.get('proxysql', []) | length > 0
+          - >-
+            groups['proxysql'] | map('extract', hostvars)
+            | map(attribute='f13_drained_node', default='')
+            | reject('equalto', inventory_hostname) | list | length == 0
+        fail_msg: "Brak potwierdzonego drain {{ inventory_hostname }} na każdej instancji ProxySQL — stop MariaDB zabroniony."
+
     - name: "Zatrzymaj i wyłącz mariadb.service na usuwanym węźle"
       ansible.builtin.systemd_service:
         name: mariadb

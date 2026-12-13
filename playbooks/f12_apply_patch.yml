@@ -78,10 +78,7 @@
   register: f12_ver_after
   changed_when: false
 
-- name: "Audit#11: restart usługi gdy binarium się zmienił (kontrolowany; bramę zdrowia sprawdzi play)"
-  ansible.builtin.systemd:
-    name: "{{ f12_service }}"
-    state: restarted
+- name: "Audit#11: restart usługi po zmianie (bramę zdrowia sprawdzi play)"
   # Restart gdy cokolwiek realnie sie zmienilo — nie tylko gdy string
   # `--version` sie roznil. dnf update galera-4, mariadb-backup albo
   # bibliotek systemowych nie rusza `mariadbd --version`, ale proces w
@@ -92,6 +89,16 @@
     and ((f12_dnf_result.changed | default(false))
          or (f12_cmd_result.changed | default(false))
          or (f12_ver_before.stdout != f12_ver_after.stdout))
+  block:
+    - name: "Restartuj MariaDB (oczekiwanie na SST/IST w bramie zdrowia Galera)"
+      ansible.builtin.include_tasks: tasks/restart_mariadb.yml
+      when: f12_role == 'galera'
+
+    - name: "Restartuj usługę ProxySQL"
+      ansible.builtin.systemd_service:
+        name: "{{ f12_service }}"
+        state: restarted
+      when: f12_role == 'proxysql'
 
 - name: "Audit#11: raport wersji (przed/po) + decyzja restart"
   ansible.builtin.debug:

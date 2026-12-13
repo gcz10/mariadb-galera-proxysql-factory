@@ -7,6 +7,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -161,6 +162,33 @@ class GaleraBackupS3Tests(unittest.TestCase):
                 json.loads(artifact.metadata_path.read_text(encoding="utf-8"))["format_version"],
                 2,
             )
+
+    def test_fetch_checks_selected_size_before_downloading_and_reuses_metadata(self):
+        name = "galera-claude-r10b-20260729-120000"
+        payload = b"selected backup contents"
+        self._add_generation(name, 1000, payload=payload)
+
+        def refuse(size):
+            self.assertEqual(size, len(payload))
+            raise pipeline.BackupError("E_STORAGE", "insufficient staging")
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(self.client, "get_object", wraps=self.client.get_object) as read,
+            patch.object(self.client, "fget_object", wraps=self.client.fget_object) as download,
+        ):
+            work = Path(td)
+            with self.assertRaisesRegex(pipeline.BackupError, "insufficient staging"):
+                self.backend.fetch_latest(work, check_payload_space=refuse)
+            read.assert_called_once_with(self.backend.bucket, f"{name}/metadata.json")
+            download.assert_not_called()
+            self.assertEqual(list(work.iterdir()), [])
+
+            read.reset_mock()
+            artifact = self.backend.fetch_latest(work)
+            self.assertEqual(artifact.payload_path.read_bytes(), payload)
+            read.assert_called_once_with(self.backend.bucket, f"{name}/metadata.json")
+            self.assertNotIn(f"{name}/metadata.json", [call.args[1] for call in download.call_args_list])
 
     def test_fetch_named_generation_ignores_unreadable_newer_metadata(self):
         older = "galera-claude-r10b-20260701-120000"
@@ -393,6 +421,14 @@ class GaleraBackupS3Tests(unittest.TestCase):
             checksum_path=checksum,
             metadata_path=metadata,
         )
+
+    def test_publish_checks_readback_capacity_before_upload(self):
+        with tempfile.TemporaryDirectory() as td:
+            artifact = self._published_artifact(Path(td), "galera-claude-r10b-20260729-120002")
+            with patch("os.statvfs", return_value=SimpleNamespace(f_frsize=4096, f_bavail=0)):
+                with self.assertRaisesRegex(pipeline.BackupError, "Insufficient free disk space for S3 backup read-back"):
+                    self.backend.publish(artifact)
+            self.assertFalse(self.client.objects)
 
     def test_readback_allocates_on_staging_filesystem(self):
         # Read-back calego payloadu MUSI powstac na filesystemie stagingu

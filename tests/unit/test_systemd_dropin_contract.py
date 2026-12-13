@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from tests.unit.test_sst_deadline_contract import _flatten
+
 REPO = Path(__file__).resolve().parents[2]
 DEST = "/etc/systemd/system/mariadb.service.d/timeoutstartsec.conf"
 
@@ -12,7 +14,7 @@ DEST = "/etc/systemd/system/mariadb.service.d/timeoutstartsec.conf"
 def dropin(path):
     plays = yaml.safe_load(path.read_text(encoding="utf-8"))
     for play in plays:
-        for task in play.get("tasks", []):
+        for task in _flatten(play.get("tasks")):
             copy = task.get("ansible.builtin.copy") or {}
             if copy.get("dest") == DEST:
                 return copy

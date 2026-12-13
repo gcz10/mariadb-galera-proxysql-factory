@@ -41,9 +41,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 REPO = Path(__file__).resolve().parents[2]
 PLAYBOOK = REPO / "playbooks" / "f11_freshness.yml"
@@ -201,6 +205,131 @@ class F11FreshnessMetricsTests(unittest.TestCase):
         return (self.textfile_dir / "isa_monitoring_state.prom").read_text(encoding="utf-8")
 
     # --- przypadki ----------------------------------------------------------
+    def configure_tls(self):
+        inventory = copy.deepcopy(INVENTORY)
+        groups = inventory["all"]["children"]
+        groups["galera"]["hosts"] = {}
+        groups["proxysql"] = {"hosts": {}}
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "test")])
+
+        def certificate(year):
+            return (
+                x509.CertificateBuilder()
+                .subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(year)
+                .not_valid_before(datetime(2020, 1, 1, tzinfo=timezone.utc))
+                .not_valid_after(datetime(year, 1, 1, tzinfo=timezone.utc))
+                .sign(key, hashes.SHA256())
+                .public_bytes(serialization.Encoding.PEM)
+            )
+
+        self.later = certificate(2045)
+        self.earlier = certificate(2035)
+        for host in ("g1", "g2", "g3"):
+            directory = self.root / host
+            directory.mkdir()
+            groups["galera"]["hosts"][host] = {
+                "tls_cert_path": str(directory / "server-cert.pem"),
+                "tls_ca_path": str(directory / "ca.pem"),
+            }
+            (directory / "server-cert.pem").write_bytes(self.later)
+            (directory / "ca.pem").write_bytes(self.later)
+        for host in ("p1", "p2"):
+            directory = self.root / host
+            tenant = directory / CLUSTER_NAME
+            tenant.mkdir(parents=True)
+            groups["proxysql"]["hosts"][host] = {
+                "proxysql_frontend_tls_dir": str(directory),
+                "proxysql_cluster_tls_dir": str(tenant),
+            }
+            (directory / "proxysql-cert.pem").write_bytes(self.later)
+            (directory / "proxysql-ca.pem").write_bytes(self.later)
+            (tenant / "ca-0123456789ab.pem").write_bytes(self.later)
+        config = dict(
+            CLUSTER_VARS, tls={"mode": "full", "per_node_certificates": True},
+            galera={"nodes_expected": 3}, proxysql={"nodes_expected": 2},
+        )
+        (self.root / "inventory.yml").write_text(yaml.safe_dump(inventory), encoding="utf-8")
+        (self.root / "cluster.yml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    def assert_tls_expiry(self, value):
+        self.assertIn(
+            f'isa_tls_cert_expiry_unixtime{{cluster="{PMM_CLUSTER_NAME}",tls_scope="galera-proxysql"}} {value}',
+            _series(self.state_metrics()),
+        )
+
+    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_tls_minimum_includes_the_last_galera_leaf(self):
+        self.configure_tls()
+        (self.root / "g3/server-cert.pem").write_bytes(self.earlier)
+        result = self.run_playbook()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_tls_expiry(int(datetime(2035, 1, 1, tzinfo=timezone.utc).timestamp()))
+
+    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_tls_minimum_includes_the_second_proxy_frontend(self):
+        self.configure_tls()
+        (self.root / "p2/proxysql-cert.pem").write_bytes(self.earlier)
+        result = self.run_playbook()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_tls_expiry(int(datetime(2035, 1, 1, tzinfo=timezone.utc).timestamp()))
+
+    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_tls_minimum_includes_each_ca_and_the_last_certificate_in_bundles(self):
+        self.configure_tls()
+        sources = (
+            self.root / "g2/ca.pem",
+            self.root / "p1/proxysql-ca.pem",
+            self.root / f"p2/{CLUSTER_NAME}/ca-0123456789ab.pem",
+        )
+        for path in sources:
+            path.write_bytes(self.later + self.earlier)
+        other = self.root / "p1/another-tenant"
+        other.mkdir()
+        (other / "ca-0123456789ab.pem").write_bytes(b"not our certificate")
+        result = self.run_playbook()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected = int(datetime(2035, 1, 1, tzinfo=timezone.utc).timestamp())
+        self.assert_tls_expiry(expected)
+        evidence = self.state_metrics()
+        for path in sources:
+            self.assertIn(f'"{path}": {expected}', evidence)
+
+    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_tls_invalid_or_missing_material_replaces_old_green_not_drill_evidence(self):
+        self.configure_tls()
+        self.write_state(None)
+        self.textfile_dir.mkdir()
+        (self.textfile_dir / "isa_monitoring_state.prom").write_text(
+            f'isa_tls_cert_expiry_unixtime{{cluster="{PMM_CLUSTER_NAME}",tls_scope="galera-proxysql"}} 2100000000\n',
+            encoding="utf-8",
+        )
+        (self.root / "p2/proxysql-cert.pem").unlink()
+        (self.root / "g2/ca.pem").write_bytes(self.later + b"-----BEGIN CERTIFICATE-----\n")
+        result = self.run_playbook()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("p2/proxysql-cert.pem", result.stdout + result.stderr)
+        self.assertIn("g2/ca.pem", result.stdout + result.stderr)
+        self.assert_tls_expiry(0)
+        self.assertNotIn("2100000000", self.state_metrics())
+        self.assertIn(
+            f'isa_restore_test_last_success_unixtime{{cluster="{PMM_CLUSTER_NAME}"}} {DRILL_UNIXTIME}',
+            _series(self.state_metrics()),
+        )
+
+    @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
+    def test_tls_missing_proxy_inventory_never_reports_success(self):
+        self.configure_tls()
+        inventory_path = self.root / "inventory.yml"
+        inventory = yaml.safe_load(inventory_path.read_text(encoding="utf-8"))
+        del inventory["all"]["children"]["proxysql"]["hosts"]["p2"]
+        inventory_path.write_text(yaml.safe_dump(inventory), encoding="utf-8")
+        result = self.run_playbook()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ProxySQL 1/2", result.stdout + result.stderr)
+        self.assert_tls_expiry(0)
+
     @unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook niedostępny w PATH")
     def test_measurement_from_successful_state_is_published_once(self):
         self.write_state(

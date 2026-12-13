@@ -48,10 +48,21 @@ Bezpośrednie `platform-infra` z `services: []` daje jawny, kontrolerowy no-op;
 żądanie usługi laboratoryjnej jest błędem także przy pustej grupie `infra`.
 
 `cluster-build` nie zasiewa danych, nie uruchamia restore-drill ani generatora
-obciążenia. Backup, konfiguracja hosta aplikacyjnego i alerty są obowiązkowe;
-`BUILD_SKIP` dopuszcza tylko inertny token `seed`. Bramka produkcyjna mierzy
-Galera/ProxySQL, endpoint TLS, hardening, SELinux, firewall, integralność
-i świeżość backupu oraz PMM bez ponownego converge i DDL pomiarowego.
+obciążenia. Backup, konfiguracja hosta i sondy aplikacyjnej oraz alerty są
+obowiązkowe; `BUILD_SKIP` dopuszcza tylko inertny token `seed`. Produkcyjne
+`cluster-build` i `cluster-production-verify` wymagają deklaracji
+`monitoring.app_sql_probe`. Wskaż `host` z grupy `app` lub `synthetic` oraz
+`metrics_port` dostępny dla PMM. Wdrożenie sondy wymaga `APP_DB_PASSWORD`
+poza repozytorium i CA frontendu ProxySQL. Na już działającym klastrze
+można ją wdrożyć przez `make cluster-app-sql-probe CLUSTER=<nazwa>`.
+
+Bramka produkcyjna mierzy Galera/ProxySQL, endpoint TLS, hardening, SELinux,
+firewall, integralność i świeżość backupu oraz PMM bez ponownego converge
+i DDL pomiarowego. W PMM wymaga jednej zgodnej pary metryk z tego samego
+odczytu po starcie weryfikacji: ostatnie zapytanie SQL z zadeklarowanego
+hosta przez VIP ma być udane i nie starsze niż 180 sekund. Sonda sprawdza
+certyfikat i tożsamość endpointu oraz właściwy backend Galera. Poprawna
+konfiguracja alertu nie jest dowodem działania ścieżki SQL.
 `lab-post-build-gate` odmawia produkcji.
 
 Walidatory YAML i preflight Ansible używają tego samego profilu. Preflight

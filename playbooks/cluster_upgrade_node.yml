@@ -245,6 +245,7 @@
   become: true
   gather_facts: false
   serial: 1
+  any_errors_fatal: true
   vars:
     # Rozmiar gcache na czas i po upgrade. Domyslnie DEKLARACJA najemcy, zeby
     # upgrade nie zmienial po cichu rozmiaru ustalonego przez operatora.
@@ -413,10 +414,12 @@
     - name: "SELinux - polityka MariaDB Galera z nowego pakietu"
       ansible.builtin.include_tasks: tasks/mariadb_selinux_policy.yml
 
-    - name: "Start MariaDB"
-      ansible.builtin.systemd:
+    # Przy TimeoutStartSec=infinity dopiero poniższa sonda ogranicza oczekiwanie.
+    - name: "Zleć start MariaDB bez blokowania"
+      ansible.builtin.systemd_service:
         name: mariadb
         state: started
+        no_block: true
 
     - name: "Czekaj na powrót węzła do Synced (runbook §5b — 5 min, ISC-55)"
       ansible.builtin.command:
@@ -429,7 +432,7 @@
           - -e
           - "SHOW GLOBAL STATUS LIKE 'wsrep_local_state_comment'"
       register: wsrep_state
-      until: "'Synced' in wsrep_state.stdout"
+      until: wsrep_state.rc == 0 and wsrep_state.stdout is match('^wsrep_local_state_comment\tSynced$')
       retries: 60
       delay: 5
       changed_when: false

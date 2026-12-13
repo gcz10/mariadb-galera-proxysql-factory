@@ -39,6 +39,8 @@ def makefile_recipes():
             recipes[current].append(pending)
             pending = ""
             continue
+        if raw in ("ifeq ($(maintenance_outer),yes)", "else", "endif"):
+            continue
         match = re.match(r"^([A-Za-z0-9_.-]+):(?!=)", raw)
         current = match.group(1) if match else None
         if current:

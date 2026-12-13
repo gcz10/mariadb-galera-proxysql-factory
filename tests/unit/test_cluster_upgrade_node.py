@@ -114,6 +114,8 @@ def main():
                     )
                 conn.commit()
                 continue
+            if upper == "SAVE MYSQL SERVERS TO DISK":
+                continue
             if "STATS_MYSQL_CONNECTION_POOL" in upper:
                 if fault == "malformed":
                     out.append("n/a")

@@ -9,11 +9,11 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from ..config import validate_retention_days
 from ..errors import BackupError, combine_failures
-from ..fsutil import file_sha256_and_size
+from ..fsutil import file_sha256_and_size, filesystem_space
 from .artifacts import (
     ArtifactSet,
     BACKUP_FILES,
@@ -156,6 +156,9 @@ class S3Backend:
                 "E_INTEGRITY",
                 f"Invalid local metadata for S3 publication '{prefix}': {exc}",
             ) from exc
+
+        staging = filesystem_space(artifact.payload_path.parent)
+        staging.require("S3 backup read-back", staging.allocation(expected_size))
 
         uploaded_keys: list[str] = []
         readback_path: Optional[Path] = None
@@ -352,36 +355,46 @@ class S3Backend:
         except Exception as exc:
             raise BackupError("E_STORAGE", f"Unreadable metadata in '{key}': {exc}") from exc
 
-    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
+    def fetch_latest(
+        self,
+        work_dir: Path,
+        *,
+        backup_name: Optional[str] = None,
+        check_payload_space: Optional[Callable[[int], None]] = None,
+    ) -> ArtifactSet:
         if backup_name is not None:
             validate_backup_name(backup_name, self.cluster_name)
         prefix = f"{backup_name}/" if backup_name is not None else f"galera-{self.cluster_name}-"
         generations = self._list_generations(prefix)
-        candidates = []
+        newest = None
         for name, files in generations.items():
             if not all(filename in files for filename in BACKUP_FILES):
                 continue
             key = f"{name}/metadata.json"
             meta = self._backup_metadata(key)
             created = backup_metadata_unixtime(meta, name, self.cluster_name, key)
-            candidates.append((created, name))
+            if newest is None or (created, name) > newest[:2]:
+                newest = created, name, meta
 
-        if not candidates:
+        if newest is None:
             if backup_name is not None:
                 raise BackupError("E_STORAGE", f"No complete backup '{backup_name}' in S3 bucket '{self.bucket}'")
             raise BackupError("E_STORAGE", f"No complete backups found in S3 bucket '{self.bucket}' for cluster '{self.cluster_name}'")
 
-        _, chosen = max(candidates)
+        _, chosen, meta = newest
+        _, expected_size = payload_expectations(meta, f"{chosen}/metadata.json")
+        listed_size = getattr(generations[chosen]["backup.tar.enc"], "size", None)
+        if listed_size is not None and listed_size != expected_size:
+            raise BackupError(
+                "E_INTEGRITY",
+                f"Encrypted payload size mismatch: expected {expected_size}, got {listed_size} in '{chosen}'",
+            )
+        if check_payload_space is not None:
+            check_payload_space(expected_size)
+
         work_dir.mkdir(parents=True, exist_ok=True)
         payload_path, checksum_path, metadata_path = (work_dir / filename for filename in BACKUP_FILES)
-
-        self.client.fget_object(self.bucket, f"{chosen}/metadata.json", str(metadata_path))
-        try:
-            meta = json.loads(metadata_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise BackupError("E_STORAGE", f"Unreadable fetched metadata in '{metadata_path}': {exc}") from exc
-        backup_metadata_unixtime(meta, chosen, self.cluster_name, str(metadata_path))
-        payload_expectations(meta, str(metadata_path))
+        metadata_path.write_text(json.dumps(meta), encoding="utf-8")
         self.client.fget_object(self.bucket, f"{chosen}/backup.sha256", str(checksum_path))
         self.client.fget_object(self.bucket, f"{chosen}/backup.tar.enc", str(payload_path))
 

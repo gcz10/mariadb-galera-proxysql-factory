@@ -49,7 +49,7 @@ USER_B = "proxysql_monitor_b"
 
 def _recipe(target: str) -> str:
     text = MAKEFILE.read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(target)}:.*?$(.*?)(?=^\S|\Z)", text, re.M | re.S)
+    match = re.search(rf"^{re.escape(target)}:.*?$(.*?)(?=^[\w.-]+:|\Z)", text, re.M | re.S)
     assert match, f"brak celu {target} w Makefile"
     return match.group(1)
 
@@ -535,8 +535,10 @@ class MixedTenantBackendGateTests(unittest.TestCase):
                 "FAKE_PROBE_LOG": str(log),
                 "PROXYSQL_MONITOR_PASSWORD_NEXT": "test-only-password",
             })
+            # This isolated backend gate has no live platform coordinator.
+            shutil.copy(SWITCH_PLAY, base)
             proc = subprocess.run(
-                [ANSIBLE_PLAYBOOK, "-i", str(inventory), str(SWITCH_PLAY),
+                [ANSIBLE_PLAYBOOK, "-i", str(inventory), str(base / SWITCH_PLAY.name),
                  "--tags", "monitor-backend-gate", "-e", "monitor_idle_user=proxysql_monitor_b"],
                 capture_output=True, text=True, env=env, cwd=tmp, timeout=60,
             )

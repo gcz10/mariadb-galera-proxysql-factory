@@ -6,6 +6,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -35,6 +36,24 @@ class GaleraBackupFilesystemsTests(unittest.TestCase):
             encoding="utf-8",
         )
         return directory
+
+    def test_publish_refuses_insufficient_destination_before_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            name = "galera-claude-r10b-20260701-120000"
+            mount = root / "mount"
+            target = mount / "claude-r10b"
+            target.mkdir(parents=True)
+            source = self._add_generation(root / "claude-r10b", name, 1000)
+            artifact = pipeline.ArtifactSet(
+                name, source / "backup.tar.enc", source / "backup.sha256", source / "metadata.json"
+            )
+            backend = pipeline.FilesystemBackend(mount, "", "claude-r10b")
+            with patch("os.statvfs", return_value=SimpleNamespace(f_frsize=4096, f_bavail=0)):
+                with self.assertRaisesRegex(pipeline.BackupError, "Insufficient free disk space for filesystem backup publication"):
+                    backend.publish(artifact)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertEqual(artifact.payload_path.read_bytes(), b"payload")
 
     def make_fake_findmnt_info(self, target: str, source: str = "/dev/sdb1", fstype: str = "nfs4", majmin: str = "8:17"):
         return {
@@ -592,13 +611,32 @@ class ManagedSMBTests(unittest.TestCase):
         defaults.update(kwargs)
         return pipeline.SMBBackend(**defaults)
 
-    def test_fetch_forwards_explicit_selector_to_filesystem_backend(self):
-        smb = self._make_smb()
-        name = "galera-claude-r10b-20260701-120000"
-        work = Path("/tmp/backup-work")
-        with patch.object(smb.fs_backend, "fetch_latest") as fetch:
-            self.assertIs(smb.fetch_latest(work, backup_name=name), fetch.return_value)
-            fetch.assert_called_once_with(work, backup_name=name)
+    def test_smb_fetch_refuses_insufficient_space_before_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            name = "galera-claude-r10b-20260701-120000"
+            smb = self._make_smb(mount_point=root / "mount")
+            source = root / "mount" / "claude-r10b" / name
+            source.mkdir(parents=True)
+            data = b"encrypted payload"
+            digest = hashlib.sha256(data).hexdigest()
+            (source / "backup.tar.enc").write_bytes(data)
+            (source / "backup.sha256").write_text(f"{digest}  backup.tar.enc\n")
+            (source / "metadata.json").write_text(json.dumps({
+                "format_version": 1, "cluster_name": "claude-r10b",
+                "backup_name": name, "created_unixtime": 1000,
+                "encrypted_sha256": digest, "encrypted_size_bytes": len(data),
+            }))
+
+            def refuse(size):
+                self.assertEqual(size, len(data))
+                raise pipeline.BackupError("E_STORAGE", "insufficient staging")
+
+            work = root / "work"
+            with self.assertRaisesRegex(pipeline.BackupError, "insufficient staging"):
+                smb.fetch_latest(work, backup_name=name, check_payload_space=refuse)
+            self.assertFalse(work.exists())
+            self.assertEqual(smb.fetch_latest(work, backup_name=name).payload_path.read_bytes(), data)
 
     def test_missing_cifs_module_diagnostic_without_mount(self):
         smb = self._make_smb(domain="DOMAIN")

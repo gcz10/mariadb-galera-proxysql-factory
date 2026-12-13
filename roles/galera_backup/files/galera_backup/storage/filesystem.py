@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from ..config import validate_retention_days
 from ..errors import BackupError, combine_failures
-from ..fsutil import file_sha256_and_size, remove_tree_or_raise
+from ..fsutil import file_sha256_and_size, filesystem_space, remove_tree_or_raise
 from ..runner import CommandRunner
 from ..textutil import normalize_smb_source, sanitize_cluster_name, validate_smb_options
 from .artifacts import (
@@ -176,6 +176,14 @@ class FilesystemBackend:
                 "E_STORAGE",
                 f"Backup destination '{final_dir}' already exists; refusing to overwrite it",
             )
+        destination = filesystem_space(cluster_dir)
+        destination.require(
+            "filesystem backup publication",
+            destination.block_size + sum(
+                destination.allocation(path.stat().st_size)
+                for path in (artifact.payload_path, artifact.checksum_path, artifact.metadata_path)
+            ),
+        )
         partial_dir.mkdir(parents=True)
 
         try:
@@ -266,7 +274,13 @@ class FilesystemBackend:
         except (OSError, ValueError) as exc:
             raise BackupError("E_STORAGE", f"Unreadable metadata in '{path}': {exc}") from exc
 
-    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
+    def fetch_latest(
+        self,
+        work_dir: Path,
+        *,
+        backup_name: Optional[str] = None,
+        check_payload_space: Optional[Callable[[int], None]] = None,
+    ) -> ArtifactSet:
         if backup_name is not None:
             validate_backup_name(backup_name, self.cluster_name)
         self._verify_mount_identity()
@@ -276,30 +290,37 @@ class FilesystemBackend:
             raise BackupError("E_STORAGE", f"Cluster directory '{cluster_dir}' does not exist")
 
         children = cluster_dir.iterdir() if backup_name is None else [cluster_dir / backup_name]
-        candidates = []
+        newest = None
         for child in children:
             if not is_backup_name(child.name, self.cluster_name) or not self._is_directory(child):
                 continue
-            if len(self._backup_files(child)) != len(BACKUP_FILES):
+            files = self._backup_files(child)
+            if len(files) != len(BACKUP_FILES):
                 continue
             metadata = child / "metadata.json"
             meta = self._backup_metadata(metadata)
             created = backup_metadata_unixtime(meta, child.name, self.cluster_name, str(metadata))
-            candidates.append((created, child))
+            if newest is None or (created, child) > newest[:2]:
+                newest = created, child, meta, files["backup.tar.enc"].st_size
 
-        if not candidates:
+        if newest is None:
             if backup_name is not None:
                 raise BackupError("E_STORAGE", f"No complete backup '{backup_name}' in filesystem mount '{self.mount_point}'")
             raise BackupError("E_STORAGE", f"No complete backups found in filesystem mount '{self.mount_point}' for cluster '{self.cluster_name}'")
 
-        _, chosen = max(candidates)
+        _, chosen, meta, listed_size = newest
+        _, expected_size = payload_expectations(meta, str(chosen / "metadata.json"))
+        if listed_size != expected_size:
+            raise BackupError(
+                "E_INTEGRITY",
+                f"Encrypted payload size mismatch: expected {expected_size}, got {listed_size} in '{chosen}'",
+            )
+        if check_payload_space is not None:
+            check_payload_space(expected_size)
+
         work_dir.mkdir(parents=True, exist_ok=True)
         payload_path, checksum_path, metadata_path = (work_dir / filename for filename in BACKUP_FILES)
-
-        shutil.copy2(chosen / "metadata.json", metadata_path)
-        meta = self._backup_metadata(metadata_path)
-        backup_metadata_unixtime(meta, chosen.name, self.cluster_name, str(metadata_path))
-        payload_expectations(meta, str(metadata_path))
+        metadata_path.write_text(json.dumps(meta), encoding="utf-8")
         shutil.copy2(chosen / "backup.sha256", checksum_path)
         shutil.copy2(chosen / "backup.tar.enc", payload_path)
 
@@ -729,11 +750,17 @@ class SMBBackend:
         except Exception as exc:
             self._reraise_after_cleanup(exc)
 
-    def fetch_latest(self, work_dir: Path, *, backup_name: Optional[str] = None) -> ArtifactSet:
+    def fetch_latest(
+        self,
+        work_dir: Path,
+        *,
+        backup_name: Optional[str] = None,
+        check_payload_space: Optional[Callable[[int], None]] = None,
+    ) -> ArtifactSet:
         try:
-            if backup_name is not None:
-                return self.fs_backend.fetch_latest(work_dir, backup_name=backup_name)
-            return self.fs_backend.fetch_latest(work_dir)
+            return self.fs_backend.fetch_latest(
+                work_dir, backup_name=backup_name, check_payload_space=check_payload_space
+            )
         except Exception as exc:
             self._reraise_after_cleanup(exc)
 

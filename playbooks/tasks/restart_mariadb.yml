@@ -1,0 +1,15 @@
+---
+# Czekaj na zakończenie stopu. Restart z no_block mógłby dopuścić
+# sondę zdrowia, gdy na sockecie odpowiada jeszcze stary proces.
+- name: "Zatrzymaj poprzedni proces MariaDB"
+  ansible.builtin.systemd_service:
+    name: mariadb
+    state: stopped
+
+# no_block (ansible.builtin.systemd_service): kolejkuj start bez czekania.
+# Wywołujący musi sprawdzić zdrowie węzła w skończonym oknie przed kolejnym.
+- name: "Zleć start MariaDB bez blokowania"
+  ansible.builtin.systemd_service:
+    name: mariadb
+    state: started
+    no_block: true

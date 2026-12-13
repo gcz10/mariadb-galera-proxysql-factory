@@ -35,6 +35,8 @@
       cluster="{{ cluster_label }}",logical_cluster="{{ cluster.name }}",backend="{{ backup.destination | lower }}"
     drill_label_set: "{{ '{' ~ drill_labels ~ '}' }}"
     tls_full: "{{ (tls | default({})).mode | default('disabled') == 'full' }}"
+    tls_proxies: "{{ groups.get('proxysql', []) }}"
+    tls_hosts: "{{ groups['galera'] + tls_proxies }}"
     # Cwiczenia odtworzeniowe sa WYMAGANE tylko przy backup.enabled ORAZ
     # harmonogramie innym niz `disabled`/pusty. `disabled` to niepusty napis
     # (schemat wymaga pola), wiec sama niepustosc nie wystarcza. JEDEN predykat
@@ -128,22 +130,78 @@
         restore_measured: "{{ (restore_state.stdout | default('{}', true) | trim) | from_json }}"
       when: restore_host | length > 0
 
-    # === Wygaśnięcie certyfikatu TLS (0 gdy tls.mode != full) ===
-    - name: "Odczytaj unixtime wygaśnięcia certyfikatu TLS (0 gdy disabled)"
-      ansible.builtin.shell: >-
-        set -o pipefail;
-        {% if (tls_full | bool) %}
-        if [ -f "{{ tls_cert_path | default('/etc/mysql/tls/server-cert.pem') }}" ]; then
-          openssl x509 -in "{{ tls_cert_path | default('/etc/mysql/tls/server-cert.pem') }}" -noout -enddate \
-            | cut -d= -f2 | xargs -I{} date -d {} +%s;
-        else echo 0; fi
-        {% else %}
-        echo 0
-        {% endif %}
-      args:
-        executable: /bin/bash
-      register: tls_expiry_epoch
+    # Tylko odczyt na wspólnej parze: nie instalujemy tam eksportera najemcy.
+    # Błąd odczytu musi zastąpić poprzednią dodatnią próbkę zerem PRZED
+    # przerwaniem przebiegu, również przy nieosiągalnym hoście delegowanym.
+    - name: "TLS: zmierz ważność wdrożonych liści i CA na każdym hoście"
+      ansible.builtin.command:
+        argv: >-
+          {{ ['python3', '-'] +
+             ([hostvars[item].tls_cert_path | default('/etc/mysql/tls/server-cert.pem'),
+               hostvars[item].tls_ca_path | default('/etc/mysql/tls/ca.pem')]
+              if item in groups['galera'] else
+              [frontend_dir ~ '/proxysql-cert.pem', frontend_dir ~ '/proxysql-ca.pem',
+               hostvars[item].proxysql_cluster_tls_dir | default('/etc/mysql/tls/' ~ cluster.name)]) }}
+        stdin: |
+          import json, ssl, subprocess, sys
+          from pathlib import Path
+
+
+          def expiry(path):
+              pem = path.read_bytes()
+              begin, end = b"-----BEGIN CERTIFICATE-----", b"-----END CERTIFICATE-----"
+              blocks = pem.split(begin)
+              if len(blocks) == 1 or blocks[0].strip():
+                  raise ValueError("brak poprawnego PEM")
+              epochs = []
+              for block in blocks[1:]:
+                  if not block.rstrip().endswith(end) or block.count(end) != 1:
+                      raise ValueError("niekompletny PEM")
+                  date = subprocess.check_output(
+                      ["openssl", "x509", "-noout", "-enddate"], input=begin + block
+                  ).decode("ascii").strip()
+                  epochs.append(ssl.cert_time_to_seconds(date.partition("=")[2]))
+              return min(epochs)
+
+
+          paths = [Path(arg) for arg in sys.argv[1:3]]
+          if len(sys.argv) == 4:
+              # tasks/proxysql_ca_trust.yml: ścieżka używana do backendu
+              # zawiera skrót treści. Nigdy nie przeglądaj CA innych najemców.
+              tenant = Path(sys.argv[3])
+              bundles = list(tenant.glob("ca-*.pem"))
+              if len(bundles) != 1:
+                  sys.exit(f"Oczekiwano jednego CA backendu: {tenant}/ca-*.pem, znaleziono {len(bundles)}")
+              paths.extend(bundles)
+
+          measured = {}
+          for path in paths:
+              try:
+                  measured[str(path)] = expiry(path)
+              except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                  sys.exit(f"{path}: {exc}")
+          print(min(measured.values()))
+          print(json.dumps(measured))
+      vars:
+        frontend_dir: "{{ hostvars[item].proxysql_frontend_tls_dir | default('/var/lib/proxysql') }}"
+      delegate_to: "{{ item }}"
+      loop: "{{ tls_hosts }}"
+      register: tls_samples
       changed_when: false
+      check_mode: false
+      failed_when: false
+      ignore_unreachable: true
+      when: tls_full | bool
+
+    - name: "TLS: wymagaj pełnego inventory i udanego pomiaru na każdym hoście"
+      ansible.builtin.set_fact:
+        tls_complete: >-
+          {{ groups['galera'] | length == galera.nodes_expected
+             and tls_proxies | length == proxysql.nodes_expected
+             and tls_hosts | unique | length == tls_hosts | length
+             and (tls_samples.results | selectattr('rc', 'defined') | selectattr('rc', 'eq', 0)
+                  | selectattr('stdout', 'match', '^[0-9]+\n') | map(attribute='item') | list) == tls_hosts }}
+      when: tls_full | bool
 
     - name: "Zapewnij katalog textfile collector"
       ansible.builtin.file:
@@ -162,9 +220,16 @@
           # HELP isa_restore_test_last_success_unixtime Unix time of the last successful restore drill.
           # TYPE isa_restore_test_last_success_unixtime gauge
           isa_restore_test_last_success_unixtime{cluster="{{ cluster_label }}"} {{ (restore_measured | default({})).unixtime | default(0, true) }}
-          # HELP isa_tls_cert_expiry_unixtime Unix time when the monitored certificate expires.
+          # HELP isa_tls_cert_expiry_unixtime Earliest expiry of Galera and ProxySQL certificates and CAs, or zero without complete evidence.
           # TYPE isa_tls_cert_expiry_unixtime gauge
-          isa_tls_cert_expiry_unixtime{cluster="{{ cluster_label }}"} {{ tls_expiry_epoch.stdout | trim | int }}
+          {% if tls_full | bool %}
+          {% for sample in tls_samples.results if sample.rc | default(-1) == 0 %}
+          # TLS {{ sample.item }}: {{ sample.stdout_lines[1] }}
+          {% endfor %}
+          isa_tls_cert_expiry_unixtime{cluster="{{ cluster_label }}",tls_scope="galera-proxysql"} {{ tls_samples.results | map(attribute='stdout_lines.0') | map('int') | min if tls_complete else 0 }}
+          {% else %}
+          isa_tls_cert_expiry_unixtime{cluster="{{ cluster_label }}"} 0
+          {% endif %}
         owner: root
         group: root
         mode: "0644"
@@ -229,3 +294,14 @@
         owner: root
         group: root
         mode: "0644"
+
+    - name: "TLS: zgłoś niepełny pomiar po publikacji metryk"
+      ansible.builtin.assert:
+        that: tls_complete
+        fail_msg: |
+          Niepełny pomiar TLS: Galera {{ groups['galera'] | length }}/{{ galera.nodes_expected }},
+          ProxySQL {{ tls_proxies | length }}/{{ proxysql.nodes_expected }}.
+          {% for sample in tls_samples.results if sample.rc | default(-1) != 0 %}
+          {{ sample.item }}: {{ sample.stderr | default(sample.msg | default('brak wyniku'), true) }}
+          {% endfor %}
+      when: tls_full | bool

@@ -9,10 +9,50 @@ runner i testy jednostkowe.
 import hashlib
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from .errors import BackupError
+
+
+def round_up(size: int, block_size: int) -> int:
+    return ((size + block_size - 1) // block_size) * block_size
+
+
+@dataclass(frozen=True)
+class FilesystemSpace:
+    path: Path
+    device: int
+    block_size: int
+    free: int
+
+    def allocation(self, size: int) -> int:
+        return round_up(size, self.block_size)
+
+    def require(self, stage: str, needed: int) -> None:
+        if needed > self.free:
+            raise BackupError(
+                "E_STORAGE",
+                f"Insufficient free disk space for {stage} at '{self.path}': "
+                f"need {needed} bytes, have {self.free} bytes available",
+            )
+
+
+def filesystem_space(path: Path) -> FilesystemSpace:
+    """Measure the filesystem that would receive writes, even for a missing directory."""
+    try:
+        existing = path.resolve()
+        while True:
+            try:
+                device = existing.stat().st_dev
+                break
+            except FileNotFoundError:
+                existing = existing.parent
+        usage = os.statvfs(existing)
+    except OSError as exc:
+        raise BackupError("E_STORAGE", f"Cannot measure free disk space at '{path}': {exc}") from exc
+    return FilesystemSpace(path, device, usage.f_frsize, usage.f_bavail * usage.f_frsize)
 
 
 def file_sha256_and_size(path: Path) -> tuple[str, int]:

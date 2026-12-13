@@ -174,24 +174,18 @@ f15_cluster_rules:
     severity: "critical"
     noDataState: "Alerting"
 
-  # Metryka isa_tls_cert_expiry_unixtime byla publikowana przez f11_freshness
-  # od dawna i NIKT jej nie pilnowal — klasyczny martwy sygnal: koszt zbierania
-  # ponoszony, wartosc zerowa. Wygasly certyfikat Galery to natychmiastowe
-  # zerwanie replikacji, awaria bez ostrzezenia i bez zwiazku z obciazeniem.
-  #
-  # Prog 30 dni jest CELOWO ten sam co TLS_CERT_MIN_DAYS w probe-hardening.py:
-  # jedna liczba do uzasadnienia zamiast dwoch, ktore z czasem sie rozjada.
-  #
-  # `requires_tls` — regula nie powstaje przy tls.mode != full. Przy wylaczonym
-  # TLS f11_freshness publikuje 0, a 0 - time() jest gleboko ujemne, wiec regula
-  # palilaby sie wiecznie na klastrze, ktory certu w ogole nie ma.
+  # Tylko pełny pomiar F11: dawna seria bez tls_scope mierzyła jeden liść.
+  # Przy tls.mode != full nie tworzymy reguły. Próg jak w probe-hardening.py.
   - uid: "{{ f15_uid_prefix }}-tls-cert-expiring"
     requires_tls: true
-    title: "TLS certificate expiring (Galera nodes)"
-    expr: "((max(isa_tls_cert_expiry_unixtime{cluster=\"{{ cluster_label }}\"}) or vector(0)) - time()) < bool (30 * 24 * 3600)"
+    title: "TLS certificate expiring (Galera, ProxySQL or CA)"
+    expr: >-
+      ((min(isa_tls_cert_expiry_unixtime{cluster="{{ cluster_label }}",tls_scope="galera-proxysql"}) or vector(0))
+      - time()) < bool (30 * 24 * 3600)
     summary: >-
-      Certyfikat TLS wezlow Galery wygasa w ciagu 30 dni albo metryka zniknela.
-      Rotacja bez przestoju: `make cluster-tls-rotate CLUSTER={{ cluster.name }}`.
+      Certyfikat Galery, frontendu ProxySQL lub CA wygasa w ciągu 30 dni albo pomiar jest niepełny.
+      Sprawdź isa_monitoring_state.prom na galera[0] i ponów `make cluster-monitoring-refresh CLUSTER={{ cluster.name }}`.
+      Wspólny frontend rotuje operator platformy.
     severity: "critical"
     noDataState: "Alerting"
 

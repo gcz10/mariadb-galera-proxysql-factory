@@ -1,14 +1,28 @@
-"""Regression tests for P3 Day-2 Ops improvements (ISC-65, ISC-23, graceful drain).
+"""Regression tests for strict Primary classification and graceful F13 drain."""
 
-Verifies:
-1. bootstrap.yml: strict anchored matching for wsrep_cluster_status=Primary
-   (ensures non-Primary is never misclassified as live Primary).
-2. f13_remove_node.yml: strict sequential ordering of:
-   - OFFLINE_SOFT drain -> wait ConnUsed=0 -> DELETE FROM mysql_servers.
-"""
-
+import os
+import sqlite3
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+
 import yaml
+
+from tests.unit.test_cluster_upgrade_node import (
+    ANSIBLE_PLAYBOOK,
+    FAKE_MARIADB,
+    IDENTITY_REAL,
+    INVENTORY,
+    PEER_IP,
+    REPO,
+    TARGET_IP,
+    TARGET_NODE,
+    deep_replace,
+    play_named,
+    seed_state,
+    tail,
+)
 
 
 class BootstrapClassificationTests(unittest.TestCase):
@@ -35,52 +49,104 @@ class BootstrapClassificationTests(unittest.TestCase):
         )
 
 
+@unittest.skipIf(ANSIBLE_PLAYBOOK is None, "ansible-playbook not on PATH")
 class RemoveNodeDrainSequenceTests(unittest.TestCase):
-    """Tests graceful drain sequence in f13_remove_node.yml."""
+    """Run the actual ProxySQL and stop guards; replace only the service stop with a marker."""
 
-    def setUp(self):
-        with open("playbooks/f13_remove_node.yml", encoding="utf-8") as f:
-            self.plays = yaml.safe_load(f)
+    def run_case(self, fault="", limit=None, skip_proxy_play=False):
+        with tempfile.TemporaryDirectory(prefix="f13-drain-") as directory:
+            base = Path(directory)
+            fake = base / "mariadb"
+            fake.write_text(FAKE_MARIADB)
+            fake.chmod(0o755)
+            for host in ("px1", "px2"):
+                if not (fault == "identity" and host == "px2"):
+                    (base / (host + ".cnf")).write_text("[client]\nuser=admin\n")
+                status = None if fault == "unregistered" and host == "px2" else "ONLINE"
+                seed_state(base / ("state." + host), status)
+            if fault == "no_stats":
+                with sqlite3.connect(base / "state.px2") as db:
+                    db.execute("DELETE FROM stats_mysql_connection_pool WHERE srv_host=?", (TARGET_IP,))
 
-    def test_drain_tasks_sequence_and_invariants(self):
-        proxysql_play = None
-        for play in self.plays:
-            if play.get("hosts") == "proxysql":
-                proxysql_play = play
-                break
+            source = yaml.safe_load((REPO / "playbooks/f13_remove_node.yml").read_text())
+            scope = play_named(source, "pełnego zakresu")
+            drain = deep_replace(
+                play_named(source, "drain + delete"), IDENTITY_REAL, str(base / "{{ inventory_hostname }}.cnf")
+            )
+            drain["environment"] = {
+                "FAKE_MARIADB_HOST": "{{ inventory_hostname }}",
+                "FAKE_MARIADB_FAULT": "{{ '" + fault + "' if inventory_hostname == 'px2' else '' }}",
+            }
+            for task in drain["tasks"]:
+                if "until" in task:
+                    task.update(retries=1, delay=0)
+            stop = play_named(source, "stop mariadbd")
+            marker = base / "stopped"
+            stop["tasks"][-1] = {
+                "ansible.builtin.copy": {"dest": str(marker), "content": "{{ inventory_hostname }}", "mode": "0600"},
+            }
+            site = base / "site.yml"
+            plays = [stop] if skip_proxy_play else [scope, drain, stop]
+            site.write_text(yaml.safe_dump(plays))
+            inventory = base / "inventory.yml"
+            inventory.write_text(yaml.safe_dump(INVENTORY, sort_keys=False))
+            cmd = [ANSIBLE_PLAYBOOK, "-i", str(inventory), str(site), "-e", "node=" + TARGET_NODE]
+            if limit:
+                cmd += ["--limit", limit]
+            proc = subprocess.run(
+                cmd, cwd=base, capture_output=True, text=True, timeout=20,
+                env={
+                    **os.environ,
+                    "PATH": str(base) + os.pathsep + os.environ["PATH"],
+                    "FAKE_MARIADB_STATE": str(base / "state"),
+                    "FAKE_SHUN_HOST": TARGET_IP,
+                },
+            )
+            backends = {}
+            for host in ("px1", "px2"):
+                with sqlite3.connect(base / ("state." + host)) as db:
+                    backends[host] = db.execute(
+                        "SELECT DISTINCT hostname FROM runtime_mysql_servers ORDER BY hostname"
+                    ).fetchall()
+            return proc, marker.read_text() if marker.exists() else None, backends
 
-        self.assertIsNotNone(proxysql_play, "ProxySQL play in f13_remove_node.yml must exist")
-        tasks = proxysql_play.get("tasks", [])
+    def test_stop_follows_drain_and_removal_on_both_proxies(self):
+        proc, stopped, backends = self.run_case()
+        self.assertEqual(proc.returncode, 0, tail(proc.stdout + proc.stderr))
+        self.assertEqual(stopped, TARGET_NODE)
+        self.assertEqual(backends, {"px1": [(PEER_IP,)], "px2": [(PEER_IP,)]})
 
-        offline_soft_idx = None
-        conn_used_idx = None
-        delete_idx = None
+    def test_missing_drain_evidence_on_second_proxy_never_reaches_stop(self):
+        for fault, reason in (
+            ("identity", "Wdróż tożsamość administratora"),
+            ("unregistered", "brak dowodu rejestracji"),
+            ("monitor_shun", "potwierdź wszystkie wpisy w runtime"),
+            ("busy", "potwierdzone zero aktywnych połączeń"),
+            ("malformed", "potwierdzone zero aktywnych połączeń"),
+            ("no_stats", "potwierdzone zero aktywnych połączeń"),
+            ("peer_error", "fake-mariadb: peer unavailable"),
+        ):
+            with self.subTest(fault=fault):
+                proc, stopped, backends = self.run_case(fault)
+                self.assertNotEqual(proc.returncode, 0, tail(proc.stdout))
+                self.assertIn(reason, proc.stdout, tail(proc.stdout + proc.stderr))
+                self.assertIsNone(stopped)
+                if fault not in {"identity", "unregistered", "peer_error"}:
+                    self.assertIn((TARGET_IP,), backends["px2"])
 
-        for idx, task in enumerate(tasks):
-            text = str(task)
-            if "OFFLINE_SOFT" in text:
-                offline_soft_idx = idx
-            if "stats_mysql_connection_pool" in text and "ConnUsed" in text:
-                conn_used_idx = idx
-                until_expr = task.get("until", "")
-                self.assertIn("== 0", str(until_expr), "ConnUsed task must wait until 0")
-            if "DELETE FROM mysql_servers" in text:
-                delete_idx = idx
+    def test_limit_with_no_or_partial_proxies_never_reaches_stop(self):
+        for limit in (TARGET_NODE, "localhost,galera,px1"):
+            with self.subTest(limit=limit):
+                proc, stopped, _ = self.run_case(limit=limit)
+                self.assertNotEqual(proc.returncode, 0, tail(proc.stdout))
+                self.assertIn("Wyłącz --limit", proc.stdout)
+                self.assertIsNone(stopped)
 
-        self.assertIsNotNone(offline_soft_idx, "Task setting OFFLINE_SOFT must exist")
-        self.assertIsNotNone(conn_used_idx, "Task waiting for ConnUsed==0 must exist")
-        self.assertIsNotNone(delete_idx, "Task deleting from mysql_servers must exist")
-
-        self.assertLess(
-            offline_soft_idx,
-            conn_used_idx,
-            "OFFLINE_SOFT must occur BEFORE waiting for active connections to drain",
-        )
-        self.assertLess(
-            conn_used_idx,
-            delete_idx,
-            "Active connections must be drained BEFORE deleting backend from ProxySQL",
-        )
+    def test_stop_requires_run_local_proxy_proof(self):
+        proc, stopped, _ = self.run_case(skip_proxy_play=True)
+        self.assertNotEqual(proc.returncode, 0, tail(proc.stdout))
+        self.assertIn("stop MariaDB zabroniony", proc.stdout)
+        self.assertIsNone(stopped)
 
 
 if __name__ == "__main__":

@@ -146,7 +146,7 @@
           # HELP isa_restore_test_last_success_unixtime Unix time of the last successful restore drill.
           # TYPE isa_restore_test_last_success_unixtime gauge
           isa_restore_test_last_success_unixtime{cluster="{{ monitoring.pmm.cluster_name }}"} 0
-          # HELP isa_tls_cert_expiry_unixtime Unix time when the monitored certificate expires.
+          # HELP isa_tls_cert_expiry_unixtime Earliest expiry of Galera and ProxySQL certificates and CAs, or zero without complete evidence.
           # TYPE isa_tls_cert_expiry_unixtime gauge
           isa_tls_cert_expiry_unixtime{cluster="{{ monitoring.pmm.cluster_name }}"} 0
         owner: root

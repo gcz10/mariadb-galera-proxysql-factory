@@ -76,6 +76,8 @@ class HardeningGateTests(unittest.TestCase):
         self.bindir.mkdir()
         (self.root / "inventory.yml").write_text(yaml.safe_dump(INVENTORY), encoding="utf-8")
         (self.root / "cluster.yml").write_text(yaml.safe_dump(CLUSTER), encoding="utf-8")
+        # Standalone SQL fixture, not a platform inventory with a proxy coordinator.
+        shutil.copy(PLAYBOOK, self.root)
 
     def _install_client(self, body):
         client = self.bindir / "mariadb"
@@ -95,7 +97,7 @@ class HardeningGateTests(unittest.TestCase):
         return subprocess.run(
             [
                 "ansible-playbook",
-                str(PLAYBOOK),
+                str(self.root / PLAYBOOK.name),
                 "-i",
                 str(self.root / "inventory.yml"),
                 "-e",

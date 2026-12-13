@@ -37,10 +37,12 @@ def run_reset(inventory: dict, extra: list[str]) -> subprocess.CompletedProcess:
         root = Path(tmp)
         (root / "inventory.yml").write_text(yaml.safe_dump(inventory), encoding="utf-8")
         (root / "cluster.yml").write_text(yaml.safe_dump(CLUSTER), encoding="utf-8")
+        # Testujemy bramki Galery w izolacji od koordynatora na ProxySQL.
+        shutil.copy(PLAY, root)
         return subprocess.run(
             [
                 "ansible-playbook",
-                str(PLAY),
+                str(root / PLAY.name),
                 "-i",
                 str(root / "inventory.yml"),
                 "-e",
