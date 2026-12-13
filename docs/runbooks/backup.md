@@ -141,6 +141,66 @@ Brak poświadczeń, niedostępny backend lub nieodczytany stan to UNDETERMINED,
 nie PASS. Odczyt całego payloadu obciąża sieć i storage.
 Pakiety klienta opisuje [Rocky Linux, Samba — klient zewnętrznego udziału](https://docs.rockylinux.org/10/labs/networking/lab8-samba/#exercise-6).
 
+### Próba integracyjna S3 po TLS
+
+Użyj odrębnego testowego endpointu, np. tymczasowego MinIO na loopbackie.
+Przygotuj dwa jednorazowe buckety z `galera-backup-owner.json` wskazującym
+`s3-probe`. Bucket zapisu ma zawierać tylko marker. Klucz konta testowego
+powinien mieć politykę donora wyłącznie w tym buckecie i nie mieć dostępu do
+drugiego. Podaj go w `GALERA_BACKUP_S3_ACCESS_KEY` i `GALERA_BACKUP_S3_SECRET_KEY`.
+Przygotuj dwa pliki PEM: CA zaufane dla nazwy endpointu oraz osobne CA,
+które nie ufa certyfikatowi tego serwera.
+
+W środowisku Python z zależnościami z `requirements-dev.txt` uruchom:
+
+```bash
+python3 tests/live/probe-s3-backup-tls.py \
+  --endpoint s3-test.example.net:9000 --cluster s3-probe \
+  --bucket s3-probe-writable --denied-bucket s3-probe-denied \
+  --ca test-ca.pem --untrusted-ca unrelated-ca.pem
+```
+
+`PASS` oznacza odmowę TLS dla niezaufanego CA, odmowę dostępu do drugiego
+bucketa oraz publikację, pobranie i odszyfrowanie syntetycznego archiwum ze
+zgodnymi SHA-256. Test zostawia zaszyfrowany artefakt: usuń zasoby testowe
+kontem administratora storage, nie przyznawaj kontu donora prawa kasowania.
+To nie jest próba `mariabackup` ani odtworzenia bazy.
+
+### Pełna próba lokalna: TLS, replikacja i fizyczne odtworzenie
+
+Z katalogu repozytorium, w środowisku Python z `requirements-dev.txt`, uruchom:
+
+```bash
+python3 tests/live/probe-physical-restore-s3-tls.py \
+  --lockfile versions/versions-el10-123.lock.yml
+```
+
+Podaj lockfile używany przez testowane wdrożenie. Sonda bierze z niego wersję
+MariaDB oraz SDK i obrazy MinIO. Wymaga lokalnego Dockera z linuksowymi
+kontenerami (opcjonalnie `--docker-context <nazwa>`); budowa obrazu może pobrać
+obrazy i pakiety. Próba nie czyta inwentarza ani sekretów labu. Tworzy osobną
+sieć wewnętrzną bez publikacji portów, własne CA, konta testowe i cztery
+buckety na jednej instancji MinIO. Nie trzeba przygotowywać środowiska
+z poprzedniej sekcji. Po zakończeniu usuwa zasoby próby; cache obrazów może zostać.
+
+O sukcesie całej próby świadczy dopiero `PASS physical restore over S3/TLS`
+i kod wyjścia 0. Sonda kolejno:
+
+1. Sprawdza odrzucenie niezaufanego CA, brak dostępu do bucketa kontrolnego
+   oraz integralność syntetycznego archiwum po odszyfrowaniu.
+2. Tworzy fizyczną kopię przez `mariadb-backup`, szyfruje ją i publikuje po TLS.
+3. Kopiuje ją do drugiego bucketa bez klucza odszyfrowania, z kontem tylko do
+   odczytu po stronie źródła. Wymaga `copied`, a po ponowieniu dla tej samej
+   generacji `already_verified`.
+4. Uruchamia `galera-backup restore` **z repliki** do pustego katalogu danych.
+   Porównuje definicje tabel, wszystkie wiersze i sprawdza znacznik próby w S3.
+5. Zmienia jeden bajt zaszyfrowanego obiektu w replice bez zmiany rozmiaru,
+   metadanych ani pliku sumy. Wymaga `E_INTEGRITY` z powodu niezgodnego SHA-256,
+   pustego katalogu danych i niezmienionego znacznika w S3.
+
+To nie jest test niezależności dwóch magazynów, wdrożenia na Rocky Linux,
+elekcji donora Galery ani dostępności docelowego magazynu operatora.
+
 ## Sekrety
 
 Sekrety przekazuj przez środowisko kontrolera albo ignorowany plik `.env`, nigdy przez repozytorium lub dodatkowe argumenty procesu:
