@@ -567,7 +567,7 @@ class FakeGrafana:
     RULES = "/graph/api/v1/provisioning/alert-rules"
     CONTACTS = "/graph/api/v1/provisioning/contact-points"
     POLICIES = "/graph/api/v1/provisioning/policies"
-    PASSWORD = "fake-admin-secret-0001"
+    PASSWORD = "<grafana-test-password>"
     AUTH = "Basic " + base64.b64encode(f"admin:{PASSWORD}".encode()).decode()
 
     def __init__(self, server_context=None):
