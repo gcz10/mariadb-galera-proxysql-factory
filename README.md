@@ -6,6 +6,35 @@ Powtarzalna fabryka klastrów MariaDB Galera z ProxySQL na istniejących hostach
 
 Zobacz `ISA.md` — jedyne źródło prawdy dla idealnego stanu, kryteriów, mapy testów i postępu.
 
+## Architektura
+
+```mermaid
+flowchart LR
+    accTitle: Ścieżka SQL i kopii w Galera Cluster Factory
+    accDescr: Aplikacja łączy się przez VIP z ProxySQL, który kieruje SQL do klastra Galera. Kopie trafiają do osobnego magazynu.
+    App["Aplikacja"] -->|SQL z TLS| VIP["VIP · Keepalived"]
+    VIP --> Proxy["Para ProxySQL"]
+    Proxy --> Galera["Klaster MariaDB Galera"]
+    Galera -.->|szyfrowane kopie| Backup["Magazyn kopii"]
+```
+
+Para ProxySQL może obsłużyć kilka klastrów; niezależne platformy mają własne
+endpointy. Diagram powyżej jest wzorcem, nie stanem konkretnego wdrożenia.
+
+**Mapa zadeklarowanej floty:** `make infra-diagram ARCHIFY=/ścieżka/do/archify/bin/archify.mjs`
+generuje `.archify/fleet/index.html` i mapy poszczególnych klastrów. Na stacji
+potrzebujesz Gita, Pythona z PyYAML i Node.js. W GitLabie pobierz
+artefakty zadania `infra-diagram`, rozpakuj całość i otwórz `.archify/fleet/index.html`.
+Zadanie odświeża mapy po zmianach deklaracji i inwentarzy w merge requestach
+i na gałęzi domyślnej. Mapy zawierają wewnętrzne nazwy i adresy hostów.
+Nie publikuj ich poza zespołem.
+
+Indeks podaje rewizję i czas generowania. Jeśli lokalna topologia różni się
+od rewizji, generator pomija odnośniki do źródeł. Nie odpytuje hostów, nie
+wskazuje właściciela VIP-a i nie służy do sprawdzania dostępności.
+Po usunięciu klastra z inwentarza kolejne generowanie usuwa jego mapę
+tylko wtedy, gdy pliki nadal odpowiadają sumom kontrolnym Archify.
+
 ## Czego wymagają maszyny
 
 Dostępu SSH, systemd, konta z sudo oraz Rocky Linux 9 albo 10 zgodnego ze

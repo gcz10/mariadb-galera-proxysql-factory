@@ -1,0 +1,43 @@
+---
+infra-diagram:
+  stage: build
+  image: debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+  variables:
+    ARCHIFY_UPDATE_CHECK_DISABLED: '1'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH)'
+      changes:
+        - .gitlab-ci.yml
+        - Makefile
+        - tools/infra-diagram.py
+        - tests/unit/test_infra_diagram.py
+        - clusters/*/cluster.yml
+        - clusters/*/inventory.yml
+        - platform/*/platform.yml
+        - platform/*/inventory.yml
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends ca-certificates curl git make nodejs python3-yaml unzip
+    - |
+      archify_dir=$(mktemp -d)
+      curl --fail --silent --show-error --location --proto '=https' \
+        https://github.com/tt-a1i/archify/releases/download/v3.2.0/archify.zip \
+        --output "$archify_dir/archify.zip"
+      printf '%s  %s\n' '70e210265c59f24dcbdf2a502ff671104b5454e7ee7d3554aecd86bad32384f5' \
+        "$archify_dir/archify.zip" | sha256sum --check
+      unzip -q "$archify_dir/archify.zip" -d "$archify_dir"
+      export ARCHIFY="$archify_dir/archify/bin/archify.mjs"
+  script:
+    - python3 -m unittest discover -s tests/unit -p 'test_infra_diagram.py'
+    - make infra-diagram
+    - test -s .archify/fleet/index.html
+  artifacts:
+    access: developer
+    paths:
+      - .archify/fleet/index.html
+      - .archify/fleet/fleet.html
+      - .archify/fleet/clusters/*.html
+      - .archify/fleet/fleet.json
+      - .archify/fleet/clusters/*.json
+    exclude:
+      - .archify/fleet/clusters/*.delivery.json
